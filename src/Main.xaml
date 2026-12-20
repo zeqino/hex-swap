@@ -11,6 +11,9 @@
   <SolidColorBrush x:Key="Gold" Color="#F2C88C"/>
   <SolidColorBrush x:Key="ControlEdge" Color="#70899E"/>
   <SolidColorBrush x:Key="Field" Color="#101821"/>
+  <SolidColorBrush x:Key="ActionInk" Color="#10332E"/>
+  <SolidColorBrush x:Key="LaunchHover" Color="#91F4E3"/>
+  <SolidColorBrush x:Key="LaunchPressed" Color="#44CAB5"/>
   <Style x:Key="Action" TargetType="{x:Type p:ButtonBase}">
    <Setter Property="Cursor" Value="Hand"/>
    <Setter Property="Foreground" Value="{StaticResource Dim}"/>
@@ -31,6 +34,41 @@
    </Setter>
   </Style>
   <Style TargetType="Button" BasedOn="{StaticResource Action}"/>
+  <Style x:Key="LaunchAction" TargetType="Button">
+   <Setter Property="Cursor" Value="Hand"/>
+   <Setter Property="Foreground" Value="{StaticResource ActionInk}"/>
+   <Setter Property="Background" Value="{StaticResource Mint}"/>
+   <Setter Property="Template">
+    <Setter.Value>
+     <ControlTemplate TargetType="Button">
+      <Border x:Name="Focus" BorderBrush="Transparent" BorderThickness="1" CornerRadius="6">
+       <Border x:Name="B" Background="{TemplateBinding Background}" CornerRadius="5">
+        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+       </Border>
+      </Border>
+      <ControlTemplate.Triggers>
+       <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Background" Value="{StaticResource LaunchHover}"/></Trigger>
+       <Trigger Property="IsKeyboardFocused" Value="True">
+        <Setter TargetName="Focus" Property="BorderBrush" Value="{StaticResource Mint}"/>
+        <Setter TargetName="Focus" Property="Padding" Value="2"/>
+       </Trigger>
+       <Trigger Property="IsPressed" Value="True"><Setter TargetName="B" Property="Background" Value="{StaticResource LaunchPressed}"/></Trigger>
+      </ControlTemplate.Triggers>
+     </ControlTemplate>
+    </Setter.Value>
+   </Setter>
+  </Style>
+  <Style x:Key="LogText" TargetType="TextBlock">
+   <Setter Property="Focusable" Value="True"/>
+   <Setter Property="ToolTipService.ShowsToolTipOnKeyboardFocus" Value="True"/>
+   <Setter Property="ToolTipService.ShowDuration" Value="30000"/>
+   <Style.Triggers>
+    <Trigger Property="IsKeyboardFocused" Value="True">
+     <Setter Property="TextDecorations" Value="Underline"/>
+     <Setter Property="Background" Value="{StaticResource Field}"/>
+    </Trigger>
+   </Style.Triggers>
+  </Style>
   <Style TargetType="CheckBox">
    <Setter Property="Foreground" Value="#EDF5FB"/>
    <Setter Property="Cursor" Value="Hand"/>
@@ -49,7 +87,7 @@
        <Trigger Property="IsChecked" Value="True">
         <Setter TargetName="Track" Property="Background" Value="{StaticResource Mint}"/>
         <Setter TargetName="Dot" Property="HorizontalAlignment" Value="Right"/>
-        <Setter TargetName="Dot" Property="Fill" Value="#10332E"/>
+        <Setter TargetName="Dot" Property="Fill" Value="{StaticResource ActionInk}"/>
        </Trigger>
        <Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="{StaticResource Mint}"/></Trigger>
        <Trigger Property="IsKeyboardFocused" Value="True"><Setter Property="Foreground" Value="{StaticResource Mint}"/><Setter TargetName="Focus" Property="BorderBrush" Value="{StaticResource Mint}"/></Trigger>
@@ -166,9 +204,11 @@
       <TextBlock x:Name="Current" FontSize="20" FontWeight="Bold" Text="等待选人" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="54"/>
       <TextBlock x:Name="Phase" Margin="0,6,0,0" Text="等待客户端" Foreground="{StaticResource Dim}" FontSize="12"/>
      </StackPanel>
-     <Border Grid.Column="2" BorderThickness="1,0,0,0" BorderBrush="#344857" VerticalAlignment="Center" Padding="21,0,0,0">
+     <Border Grid.Column="2" BorderThickness="1,0,0,0" BorderBrush="#344857" VerticalAlignment="Center" Padding="15,0,0,0">
       <StackPanel>
-       <CheckBox x:Name="AutoAccept" Content="自动接受对局" Margin="0,0,0,6"
+       <CheckBox x:Name="AutoCreateLobby" Content="自动建海克斯房"
+        ToolTip="连接客户端或开启此项时，若空闲且没有房间，创建并进入海克斯大乱斗房间。&#10;手动退房后不会重建，也不会自动开始匹配。"/>
+       <CheckBox x:Name="AutoAccept" Content="自动接受对局"
         ToolTip="海克斯大乱斗和普通大乱斗匹配成功后，自动接受对局。"/>
        <CheckBox x:Name="AutoReturn" Content="自动返回房间"
         ToolTip="进入点赞页或战绩页 3 秒后尝试回房，可能跳过点赞，不会自动开始匹配。"/>
@@ -206,18 +246,27 @@
       <Path Stroke="#50788B" StrokeThickness="1.5" Data="M52 20V14L75 1 98 14V20 M98 34V40L75 53 52 40V34"/>
       <Path Stroke="{StaticResource Mint}" StrokeThickness="2.4" StrokeLineJoin="Round" Data="M61 22H88L81 15 M89 32H62L69 39"/>
      </Grid>
-     <TextBlock x:Name="Reason" FontSize="14" FontWeight="Bold" TextAlignment="Center" Text="正在连接客户端"/>
+     <TextBlock x:Name="Reason" FontSize="14" FontWeight="Bold" TextAlignment="Center" Text="正在连接客户端" AutomationProperties.LiveSetting="Polite"/>
      <TextBlock x:Name="Hint" MaxWidth="355" TextWrapping="Wrap" TextAlignment="Center" Margin="0,6,0,0" LineHeight="20" FontSize="12" Foreground="{StaticResource Dim}"/>
+     <Button x:Name="Launch" Visibility="Collapsed" HorizontalAlignment="Center" Width="152" Height="34"
+      Margin="0,12,0,0" Style="{StaticResource LaunchAction}" FontWeight="Bold"
+      AutomationProperties.Name="启动英雄联盟" ToolTip="通过 WeGame 启动国服英雄联盟">
+      <StackPanel Orientation="Horizontal">
+       <Path Data="M0 0L9 6L0 12Z" VerticalAlignment="Center" Margin="0,0,9,0"
+        Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType={x:Type Button}}}"/>
+       <TextBlock Text="启动英雄联盟"/>
+      </StackPanel>
+     </Button>
     </StackPanel>
    </Grid>
-   <Border Grid.Row="3" Background="#121D28" BorderThickness="0,1,0,0" BorderBrush="#2B3B49" Padding="21,0,15,8">
+   <Border x:Name="HistoryFrame" Grid.Row="3" Background="#121D28" BorderThickness="0,1,0,0" BorderBrush="#2B3B49" Padding="21,0,15,8">
     <Grid x:Name="HistoryArea">
      <Grid.RowDefinitions><RowDefinition Height="38"/><RowDefinition/></Grid.RowDefinitions>
      <TextBlock Text="操作记录" FontWeight="Bold" VerticalAlignment="Center"/>
      <Button x:Name="Help" Content="使用说明" FontSize="12" HorizontalAlignment="Right" Padding="6,3"/>
-     <ScrollViewer x:Name="History" Grid.Row="1" VerticalScrollBarVisibility="Auto">
+     <ScrollViewer x:Name="History" Grid.Row="1" VerticalScrollBarVisibility="Auto" Focusable="False" KeyboardNavigation.TabNavigation="Once">
       <ScrollViewer.Resources><Style TargetType="ScrollBar" BasedOn="{StaticResource VerticalScroll}"/></ScrollViewer.Resources>
-      <StackPanel x:Name="Logs"/>
+      <StackPanel x:Name="Logs" KeyboardNavigation.DirectionalNavigation="Contained"/>
      </ScrollViewer>
     </Grid>
    </Border>

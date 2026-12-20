@@ -15,6 +15,8 @@ const server = https.createServer({cert:fs.readFileSync(certFile),key:fs.readFil
 fs.unlinkSync(keyFile)
 fs.unlinkSync(certFile)
 fs.rmdirSync(folder)
+let created = false
+let lobbyShown = false
 let accepted = false
 let current = 103
 let returned = false
@@ -33,9 +35,36 @@ server.on('request',(req,res)=>{
       res.setHeader('Content-Type','image/png')
       return res.end(fs.readFileSync('ui/icons/103.png'))
     case 'GET /lol-gameflow/v1/session': {
+      if (!created) {
+        res.writeHead(404)
+        return res.end()
+      }
+      if (!lobbyShown) {
+        lobbyShown = true
+        return res.end(JSON.stringify({phase:'Lobby',gameData:{queueId:2400}}))
+      }
       const postGame = rejectEarly ? 'PreEndOfGame' : 'EndOfGame'
       const phase = returned ? 'Lobby' : current === 81 ? postGame : accepted ? 'ChampSelect' : 'ReadyCheck'
       return res.end(JSON.stringify({phase,gameData:{queue:{id:2400},gameId:5000000000}}))
+    }
+    case 'GET /lol-gameflow/v1/gameflow-phase':
+      return res.end(JSON.stringify(created ? 'Lobby' : 'None'))
+    case 'GET /lol-lobby/v2/lobby':
+      assert.equal(created,false)
+      res.writeHead(404)
+      return res.end()
+    case 'POST /lol-lobby/v2/lobby': {
+      assert.equal(created,false)
+      assert.deepEqual(requests.slice(-3),['GET /lol-gameflow/v1/gameflow-phase','GET /lol-lobby/v2/lobby',route])
+      assert.match(req.headers['content-type'],/^application\/json\b/)
+      let body = ''
+      req.on('data',chunk=>{ body += chunk })
+      return req.on('end',()=>{
+        assert.deepEqual(JSON.parse(body),{queueId:2400})
+        created = true
+        res.writeHead(204)
+        res.end()
+      })
     }
     case 'POST /lol-lobby/v2/play-again':
       assert.equal(current,81)
@@ -75,6 +104,7 @@ server.listen(0,'127.0.0.1',()=>{
     server.close()
     console.log(requests)
     assert.equal(code,0)
+    assert.equal(created,true)
     assert.equal(current,81)
     assert.equal(accepted,true)
     assert.equal(returned,true)

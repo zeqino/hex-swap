@@ -16,6 +16,7 @@ namespace HexSwap
         public const int DelayLimitMinMs = 0;
         public const int DelayLimitMaxMs = 1000;
 
+        public bool AutoCreateLobby { get; set; }
         public bool AutoAccept { get; set; }
         public bool AutoReturn { get; set; }
         public bool Pinned { get; set; }
@@ -107,6 +108,8 @@ namespace HexSwap
         internal int WsRetryMs = 15000;
 
         IClient client;
+        int lobbyCheck;
+        public bool CreatingLobby { get; private set; }
         public IHeroAssets Assets { get { return client as IHeroAssets; } }
         bool stopped, accepted, sendingAccept, initialPicksComplete, hasSwapped;
         int revision, attempts, reservationSeq;
@@ -129,6 +132,11 @@ namespace HexSwap
 
         public int Error = -5;
         public int Current, Pending, Queue, Reserved;
+        public int? ReservedDelayMs { get; private set; }
+        public long SwapWaitMs
+        {
+            get { return hasSwapped ? Math.Max(0, lastSwapAtMs + SwapThrottleMs - NowMs()) : 0; }
+        }
         public int[] Bench = new int[0];
         public string Phase = "";
         public bool UsingEvents { get; private set; }
@@ -164,6 +172,7 @@ namespace HexSwap
         {
             if (Reserved == 0 && reservationCts == null) return;
             Reserved = 0;
+            ReservedDelayMs = null;
             reservationSeq++;
             var cts = reservationCts;
             reservationCts = null;
@@ -204,6 +213,46 @@ namespace HexSwap
                 await AcceptFromEvent(Queue, null);
         }
 
+        // Only called on a new connection or an explicit toggle. Leaving a party
+        // also produces a None phase, which must never trigger another creation.
+        internal async Task UpdateAutoCreateLobby()
+        {
+            if (!settings.AutoCreateLobby)
+            {
+                lobbyCheck++;
+                return;
+            }
+            if (stopped || client == null || Error != 0 || Phase != "None" || CreatingLobby) return;
+
+            var connection = client;
+            int check = ++lobbyCheck;
+            CreatingLobby = true;
+            StatusChanged();
+            try
+            {
+                bool available = await connection.CanCreateLobby();
+                if (stopped || connection != client || check != lobbyCheck || !settings.AutoCreateLobby) return;
+                if (!available)
+                {
+                    Log("已有房间或客户端忙，已跳过建房", false);
+                    return;
+                }
+                await connection.CreateMayhemLobby();
+                if (!stopped && connection == client && check == lobbyCheck)
+                    Log("已请求创建海克斯大乱斗房间", false);
+            }
+            catch (Exception)
+            {
+                if (!stopped && connection == client && check == lobbyCheck)
+                    Log("未确认建房，请在客户端查看或手动创建", true);
+            }
+            finally
+            {
+                CreatingLobby = false;
+                if (!stopped) StatusChanged();
+            }
+        }
+
         static bool IsReturnPhase(string phase)
         {
             return phase == "PreEndOfGame" || phase == "EndOfGame";
@@ -214,6 +263,7 @@ namespace HexSwap
             int queue = flow == null ? 0 : flow.QueueId();
             string phase = flow == null ? "None" : flow.phase ?? "None";
             long id = flow == null || flow.gameData == null ? 0 : flow.gameData.gameId;
+            if (phase != "None") lobbyCheck++;
             // Honor and results share the same deadline for this match.
             if (queue != Queue || id != gameId || !IsReturnPhase(phase))
             {
@@ -343,6 +393,18 @@ namespace HexSwap
                 String.Equals(action.type, "pick", StringComparison.OrdinalIgnoreCase));
         }
 
+        static string SwapTiming(long? readyAt, long sentAt)
+        {
+            return readyAt.HasValue ? " · 实际延迟 " + Math.Max(0, sentAt - readyAt.Value) + "ms" : "";
+        }
+
+        string ReservationStage(long now)
+        {
+            long readyAt;
+            if (!benchReadyAt.TryGetValue(Reserved, out readyAt)) return "初选中";
+            return now < readyAt ? "冷却中" : "冷却后 " + (now - readyAt) + "ms";
+        }
+
         void SetRoster(Selection select)
         {
             if (select == null)
@@ -350,8 +412,10 @@ namespace HexSwap
                 Current = 0;
                 Bench = new int[0];
                 initialPicksComplete = false;
+                if (Reserved != 0)
+                    ClearReservation("预约中止 · " + (Error == 0 ? "选人状态已变化" : "连接中断") +
+                        " · " + ReservationStage(NowMs()) + " · " + Name(Reserved), true, false);
                 benchReadyAt.Clear();
-                ClearReservation(null, false, false);
                 return;
             }
             Champion me = null;
@@ -364,6 +428,12 @@ namespace HexSwap
                     .Where(id => id > 0 && id != nextCurrent).Distinct().ToArray();
 
             long now = NowMs();
+            if (Reserved != 0 && !nextBench.Contains(Reserved))
+            {
+                bool obtained = nextCurrent == Reserved;
+                string result = obtained ? "已换到" : "未抢到";
+                ClearReservation(result + "（未发送）· " + ReservationStage(now) + " · " + Name(Reserved), !obtained, false);
+            }
             if (!initialPicksComplete)
             {
                 // Start once on the first confirmed finalization snapshot, including a late connection.
@@ -389,9 +459,7 @@ namespace HexSwap
             Current = nextCurrent;
             Bench = nextBench;
 
-            if (Reserved != 0 && !Bench.Contains(Reserved))
-                ClearReservation(Name(Reserved) + "已离开候补席，已取消预约", true, false);
-            else if (initialPicksComplete && waitingReservation != null)
+            if (initialPicksComplete && waitingReservation != null)
             {
                 var waiting = waitingReservation;
                 waitingReservation = null;
@@ -609,7 +677,14 @@ namespace HexSwap
                     if (stopped) { next.Dispose(); return; }
                     client = next;
                 }
-                var flow = await client.GameFlow();
+                Flow flow;
+                try { flow = await client.GameFlow(); }
+                catch (ClientError ex)
+                {
+                    // An idle LCU may have no gameflow session at all.
+                    if (ex.Code != 404) throw;
+                    flow = new Flow { phase = "None" };
+                }
                 if (stopped || serial != revision) return;
                 int queue = flow == null ? 0 : flow.QueueId();
                 string phase = flow == null ? "None" : flow.phase ?? "None";
@@ -617,6 +692,7 @@ namespace HexSwap
                 if (phase == "ChampSelect" && Flow.IsSupportedQueue(queue))
                     select = await client.Select();
                 if (stopped || serial != revision) return;
+                bool justConnected = Error != 0;
                 Error = 0;
                 SetFlow(flow);
                 pendingSelect = null;
@@ -625,6 +701,8 @@ namespace HexSwap
                 if (phase == "ReadyCheck") await MaybeAccept(queue, null);
                 else ResetReadyCheck();
                 if (IsReturnPhase(phase)) await UpdateAutoReturn();
+                if (justConnected && phase == "None" && settings.AutoCreateLobby)
+                    await UpdateAutoCreateLobby();
             }
             catch (Exception ex)
             {
@@ -656,24 +734,25 @@ namespace HexSwap
                 return false;
             }
 
+            long? readyAt = null;
             bool waitForPicks = settings.DelaySwap && WaitingForInitialPicks;
-            long remainingMs = settings.DelaySwap ? CooldownRemainingMs(id) : 0;
-            if (waitForPicks || remainingMs > 0)
+            if (waitForPicks || (settings.DelaySwap && CooldownRemainingMs(id) > 0))
             {
                 settings.Normalize();
                 int minMs = settings.DelayMinMs;
                 int maxMs = settings.DelayMaxMs;
                 int extraMs = minMs == maxMs ? minMs : NextRandom(minMs, maxMs);
-                long waitMs = remainingMs + extraMs;
+                string plan = "计划延迟 " + extraMs + "ms";
 
                 ClearReservation(null, false, false);
                 int seq = ++reservationSeq;
                 var cts = CancellationTokenSource.CreateLinkedTokenSource(stopCts.Token);
                 reservationCts = cts;
                 Reserved = id;
+                ReservedDelayMs = extraMs;
                 var waiting = waitForPicks ? new TaskCompletionSource<bool>() : null;
                 waitingReservation = waiting;
-                Log("已预约换为" + Name(id) + (waitForPicks ? "，等待初选阶段结束" : "，等待 " + waitMs + "ms"), false);
+                Log("已预约换为" + Name(id) + (waitForPicks ? "，等待初选阶段结束" : " · " + plan), false);
                 Changed();
                 try
                 {
@@ -681,9 +760,13 @@ namespace HexSwap
                     {
                         await waiting.Task;
                         if (stopped || seq != reservationSeq) return false;
-                        waitMs = CooldownRemainingMs(id) + extraMs;
-                        Log("初选阶段已结束，等待 " + waitMs + "ms", false);
+                        Log("初选阶段已结束 · " + plan, false);
                     }
+                    // Keep the original deadline even after the target leaves the bench on success.
+                    long deadline;
+                    if (stopped || seq != reservationSeq || !benchReadyAt.TryGetValue(id, out deadline)) return false;
+                    readyAt = deadline;
+                    long waitMs = Math.Max(0, deadline - NowMs()) + extraMs;
                     await DelayAsync((int)Math.Min(waitMs, Int32.MaxValue), cts.Token);
                 }
                 catch (OperationCanceledException)
@@ -695,38 +778,41 @@ namespace HexSwap
                     if (reservationSeq == seq)
                     {
                         Reserved = 0;
+                        ReservedDelayMs = null;
                         if (reservationCts == cts) reservationCts = null;
                         cts.Dispose();
                         if (!stopped) Changed();
                     }
                 }
-                if (stopped || seq != reservationSeq || client == null || Pending != 0 ||
-                    !Supported || Phase != "ChampSelect" || Current <= 0 || !Bench.Contains(id))
-                    return false;
-                return await ExecuteSwap(id);
+                if (stopped || seq != reservationSeq) return false;
             }
-
-            if (Reserved != 0) ClearReservation(null, false, true);
-            return await ExecuteSwap(id);
+            return await ExecuteSwap(id, readyAt);
         }
 
-        async Task<bool> ExecuteSwap(int id)
+        async Task<bool> ExecuteSwap(int id, long? readyAt)
         {
-            if (stopped || client == null || Pending != 0 || !Supported ||
+            if (stopped) return false;
+            if (client == null || Pending != 0 || !Supported ||
                 Phase != "ChampSelect" || Current <= 0 || !Bench.Contains(id))
-                return false;
-
-            long now = NowMs();
-            if (hasSwapped && now - lastSwapAtMs < SwapThrottleMs)
             {
-                Log("操作过快，请稍后再试", true);
+                Log("未发送 · 选人状态已变化 · " + Name(id), true);
                 return false;
             }
+
+            if (SwapWaitMs > 0)
+            {
+                Log("未发送 · 操作过快 · " + Name(id), true);
+                return false;
+            }
+            // A rejected click must not discard a valid pending reservation.
+            if (Reserved != 0) ClearReservation(null, false, false);
             hasSwapped = true;
-            lastSwapAtMs = now;
+            lastSwapAtMs = NowMs();
             revision++;
             Pending = id;
             Changed();
+            long sentAt = NowMs();
+            bool confirming = false;
             try
             {
                 try
@@ -738,6 +824,7 @@ namespace HexSwap
                     lastSwapAtMs = NowMs();
                 }
                 // Only confirm the exchange once the new hero belongs to this player's cell.
+                confirming = true;
                 foreach (var delay in new[] { 0, 100, 220, 400 })
                 {
                     if (delay != 0)
@@ -751,16 +838,19 @@ namespace HexSwap
                     SetRoster(session);
                     if (Current == id)
                     {
-                        Log("已换到" + Name(id), false);
+                        Log("已换到" + Name(id) + SwapTiming(readyAt, sentAt), false);
                         return true;
                     }
                     if (!Bench.Contains(id)) break;
                 }
-                Log("未确认换到" + Name(id) + "，请查看客户端", true);
+                Log("未确认换到" + Name(id) + SwapTiming(readyAt, sentAt) + " · 请查看客户端", true);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                if (!stopped) Log("未能换到" + Name(id) + "，请检查候补席或换人冷却", true);
+                var failure = ex as ClientError;
+                string reason = confirming ? "确认失败" : "请求失败";
+                string status = failure == null ? "请查看客户端" : "HTTP " + failure.Code;
+                if (!stopped) Log(reason + " · " + status + SwapTiming(readyAt, sentAt) + " · " + Name(id), true);
             }
             finally
             {

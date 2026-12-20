@@ -7,7 +7,7 @@ New-Item -ItemType Directory -Force -Path output,dist | Out-Null
 & .\scripts\New-AppIcon.ps1 -Destination "$PSScriptRoot\output\HexSwap.ico"
 $common = @('/nologo','/utf8output','/codepage:65001','/optimize+','/platform:anycpu',
   '/r:System.Management.dll','/r:System.Web.Extensions.dll','/r:System.Net.Http.dll',
-  'src\Client.cs','src\Engine.cs','src\Demo.cs')
+  'src\Client.cs','src\Engine.cs','src\Demo.cs','src\GameLauncher.cs')
 if ($Test) {
     & $csc /target:exe /out:output\Tests.exe @common test\Tests.cs
     if ($LASTEXITCODE) { throw 'Test compilation failed' }

@@ -188,6 +188,40 @@ class Tests : Demo
         }
     }
 
+    static void TestLaunchCommand()
+    {
+        const string exe = @"D:\Program Files (x86)\WeGame\wegame.exe";
+        Assert(GameLauncher.ParseWeGamePath(exe) == exe &&
+            GameLauncher.ParseWeGamePath("\"" + exe + "\",0") == exe &&
+            GameLauncher.ParseWeGamePath("\"" + exe + "\" \"%1\"") == exe,
+            "recognize installed WeGame paths and drop icon index or URL placeholder");
+        Assert(GameLauncher.ParseWeGamePath("wegame.exe") == null &&
+            GameLauncher.ParseWeGamePath(exe + " --other") == null &&
+            GameLauncher.ParseWeGamePath(@"C:\Other\notwegame.exe") == null &&
+            GameLauncher.BuildStartInfo(null, null) == null, "reject unknown executables and registry arguments");
+        string root = Path.Combine(Path.GetTempPath(), "英雄联盟 (26) " + Guid.NewGuid().ToString("N"));
+        string folder = Path.Combine(root, "LeagueClient");
+        string stub = Path.Combine(folder, "LeagueClient.exe");
+        Directory.CreateDirectory(folder);
+        try
+        {
+            File.WriteAllBytes(stub, new byte[0]);
+            var info = GameLauncher.BuildStartInfo(exe, root + "\\");
+            Assert(info.FileName == exe && info.WorkingDirectory == Path.GetDirectoryName(exe) &&
+                info.Arguments == "--StartFor=26 --AddPath=\"" + root + "\" --AutoLaunch=1",
+                "request automatic League launch with a quoted Chinese install directory");
+            Assert(GameLauncher.BuildStartInfo(exe, null).Arguments == "--StartFor=26 --AutoLaunch=1" &&
+                GameLauncher.BuildStartInfo(exe, root + "\" --GameName=other").Arguments == "--StartFor=26 --AutoLaunch=1",
+                "missing or invalid install hint leaves game discovery to WeGame");
+        }
+        finally
+        {
+            File.Delete(stub);
+            Directory.Delete(folder);
+            Directory.Delete(root);
+        }
+    }
+
     static async Task TestTlsScope()
     {
         var allowed = (HttpWebRequest)WebRequest.Create("https://127.0.0.1:41234/");
@@ -403,6 +437,8 @@ class Tests : Demo
         using (var app = new Engine(() => this, prefs))
         {
             app.NowMs = () => now;
+            var errors = new List<string>();
+            app.Log = (msg, error) => { if (error) errors.Add(msg); };
             app.DelayAsync = (ms, ct) => { waits.Add(ms); return gate.Task; };
             await app.Poll();
             Session.phase = "ChampSelect";
@@ -433,8 +469,11 @@ class Tests : Demo
             app.CancelReservation();
             Assert(!await early, "cancel while waiting for picks");
             var removed = app.Swap(22);
+            now += 312;
             update(3);
             Assert(!await removed && swaps == 0, "removing a target cancels an early reservation");
+            Assert(errors.Count == 1 && !errors[0].Contains("ms") && errors[0].Contains("初选"),
+                "initial picks do not count as swap delay and manual cancellation is not a miss");
             prefs.DelayMinMs = prefs.DelayMaxMs = 175;
             var reservation = app.Swap(81);
             now += 2000;
@@ -510,10 +549,11 @@ class Tests : Demo
 
             // 3. 1000ms client throttle after successful swap
             fakeNow += 999;
-            Assert(!await app.Swap(103) && swaps == 1, "swap throttled at 999ms after previous swap");
+            Assert(app.SwapWaitMs == 1 && !await app.Swap(103) && swaps == 1,
+                "swap throttled at 999ms after previous swap");
             fakeNow += 1;
             recordedDelays.Clear();
-            Assert(await app.Swap(103) && app.Current == 103 && swaps == 2,
+            Assert(app.SwapWaitMs == 0 && await app.Swap(103) && app.Current == 103 && swaps == 2,
                 "self-dropped hero swaps after throttle passes");
             Assert(recordedDelays.Count == 0, "self-dropped hero with no cooldown swaps immediately");
 
@@ -523,7 +563,7 @@ class Tests : Demo
             Assert(!await app.Swap(81) && swaps == 3, "failed swap returns false");
             failSwap = false;
             fakeNow += 500;
-            Assert(!await app.Swap(81) && swaps == 3, "swap throttled at 500ms after failed swap");
+            Assert(app.SwapWaitMs == 500 && !await app.Swap(81) && swaps == 3, "swap throttled at 500ms after failed swap");
             fakeNow += 500; // now 1000ms since failure
 
             // 5. Teammate adds new heroes 222 and 99 -> 3000ms cooldown
@@ -569,10 +609,14 @@ class Tests : Demo
             delayGate = new TaskCompletionSource<bool>();
             var res157 = app.Swap(157);
             Assert(app.Reserved == 157, "reserved 157");
+            fakeNow += 3042;
             Heroes = new[] { 99, 81, 222 }; // teammate took 157
             await app.Poll();
             Assert(app.Reserved == 0 && !await res157 && swaps == 4,
                 "reservation auto-cancels when hero leaves bench");
+            Assert(logs.Last().Contains("#157") && !logs.Last().Contains("3042ms") &&
+                logs.Last().Contains("未发送") && logs.Last().Contains("冷却后 42ms"),
+                "missed reservation reports elapsed time: " + logs.Last());
 
             // 11. Leaving ChampSelect clears cooldown records and cancels active reservation
             Heroes = new[] { 99, 81, 222, 51 };
@@ -580,10 +624,13 @@ class Tests : Demo
             delayGate = new TaskCompletionSource<bool>();
             var res51 = app.Swap(51);
             Assert(app.Reserved == 51, "reserved 51");
+            fakeNow += 120;
             Session.phase = "Lobby";
             await app.Poll();
             Assert(app.Reserved == 0 && !await res51 && app.CooldownRemainingMs(51) == 0,
                 "leaving ChampSelect cancels reservation and clears bench cooldown tracking");
+            Assert(logs.Last().Contains("预约中止") && !logs.Last().Contains("ms"),
+                "ending champ select during cooldown reports an interruption without wait time");
 
             // 12. Custom DelayMinMs/DelayMaxMs, equal fixed offset, 0ms, and live normalization
             Session.phase = "ChampSelect";
@@ -665,6 +712,73 @@ class Tests : Demo
             await app.Poll();
             Assert(await app.Swap(412) && swaps == 9 && recordedDelays.Single() == 3000,
                 "zero extra delay preserves remaining cooldown");
+        }
+    }
+
+    static async Task TestEarlySwapTiming()
+    {
+        var client = new Tests { pending = new TaskCompletionSource<bool>() };
+        var prefs = new Options { DelayMinMs = 70, DelayMaxMs = 180 };
+        var logs = new List<string>();
+        long now = 0;
+        using (var engine = new Engine(() => client, prefs))
+        {
+            engine.NowMs = () => now;
+            engine.Log = (text, error) => logs.Add(text);
+            engine.NextRandom = (min, max) => 120;
+            engine.DelayAsync = (ms, ct) => { now += ms + 4; return Task.FromResult(0); };
+            await engine.Poll();
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Select, Deleted = true });
+            var roster = await client.Select();
+            roster.timer.phase = "BAN_PICK";
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Select, Select = roster });
+            var swap = engine.Swap(81);
+            Assert(engine.ReservedDelayMs==120, "delay is available as soon as the initial pick is reserved");
+            prefs.DelayMinMs=10;
+            prefs.DelayMaxMs=20;
+            now += 1150;
+            roster.timer.phase = "FINALIZATION";
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Select, Select = roster });
+            Assert(client.swaps == 1 && now == 4274 && !engine.ReservedDelayMs.HasValue,
+                "editing settings preserves the original plan and clears it when sent");
+            now += 97;
+            client.pending.SetResult(true);
+            Assert(await swap && logs.Last() == "已换到#81 · 实际延迟 124ms",
+                "4371ms from click must exclude picks, cooldown and confirmation from delay: " + logs.Last());
+            Assert(logs.Any(x => x.Contains("计划延迟 120ms")) && !logs.Any(x => x.Contains("3120ms") || x.Contains("4371ms")),
+                "plan shows only the sampled delay");
+        }
+    }
+
+    static async Task TestSwapTiming()
+    {
+        var client = new Tests { failSwap = true };
+        var prefs = new Options { DelayMinMs = 150, DelayMaxMs = 150 };
+        long now = 100;
+        var errors = new List<string>();
+        using (var engine = new Engine(() => client, prefs))
+        {
+            engine.NowMs = () => now;
+            engine.DelayAsync = (ms, ct) => { now += ms; return Task.FromResult(0); };
+            engine.Log = (text, error) => { if (error) errors.Add(text); };
+            await engine.Poll();
+            now += 400;
+            client.pending = new TaskCompletionSource<bool>();
+            var swap = engine.Swap(81);
+            now += 38;
+            client.pending.SetResult(true);
+            Assert(!await swap && errors.Count == 1 && errors[0] == "请求失败 · HTTP 500 · 实际延迟 150ms · #81",
+                "mid-cooldown click excludes the remaining cooldown even on rejection: " + errors.LastOrDefault());
+
+            now += 1000;
+            client.failSwap = false;
+            client.unavailable = true;
+            client.pending = new TaskCompletionSource<bool>();
+            swap = engine.Swap(81);
+            now += 71;
+            client.pending.SetResult(true);
+            Assert(!await swap && errors.Count == 2 && errors[1] == "未确认换到#81 · 请查看客户端",
+                "immediate swap reports the outcome without timing: " + errors.LastOrDefault());
         }
     }
 
@@ -776,6 +890,105 @@ class Tests : Demo
             await app.UpdateAutoAccept();
             Assert(app.PlayerResponse=="Declined" && client.accepts==1 && !app.Accepted,
                 "enabling after a manual decline preserves the response");
+        }
+    }
+
+    sealed class LobbyClient : Demo
+    {
+        public int Checks, Creates;
+        public bool Occupied, Reject, Offline;
+        public TaskCompletionSource<bool> Gate;
+
+        public LobbyClient() { Session = new Flow { phase = "None" }; }
+        public override Task<Flow> GameFlow()
+        {
+            if (Offline) throw new ClientError(503);
+            return base.GameFlow();
+        }
+        public override Task<bool> CanCreateLobby()
+        {
+            Checks++;
+            return Gate == null ? Task.FromResult(!Occupied) : Gate.Task;
+        }
+        public override Task CreateMayhemLobby()
+        {
+            Creates++;
+            if (Reject) throw new ClientError(409);
+            return base.CreateMayhemLobby();
+        }
+    }
+
+    static async Task TestAutoCreateLobby()
+    {
+        var client = new LobbyClient();
+        var prefs = new Options { AutoAccept = false };
+        using (var engine = new Engine(() => client, prefs))
+        {
+            await engine.Poll();
+            Assert(!prefs.AutoCreateLobby && client.Checks == 0, "no lobby queries until opted in");
+            prefs.AutoCreateLobby = true;
+            await engine.UpdateAutoCreateLobby();
+            Assert(client.Creates == 1 && engine.Phase == "None", "enabling while idle requests a lobby without assuming success");
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow, Flow = client.Session });
+            Assert(engine.Phase == "Lobby" && engine.Queue == 2400, "Mayhem lobby confirmed via flow event");
+            client.Session = new Flow { phase = "None" };
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow, Deleted = true });
+            await engine.Poll();
+            await engine.Poll();
+            Assert(client.Checks == 1 && client.Creates == 1, "leaving a lobby does not trigger recreation via WS or polling");
+
+            client.Offline = true;
+            await engine.Poll();
+            client.Offline = false;
+            await engine.Poll();
+            Assert(client.Creates == 2, "reconnecting while idle creates once");
+        }
+        foreach (var phase in new[] { "Lobby", "Matchmaking", "ReadyCheck", "ChampSelect", "InProgress", "EndOfGame", "Unknown" })
+        {
+            client = new LobbyClient();
+            client.Session.phase = phase;
+            using (var engine = new Engine(() => client, prefs))
+            {
+                await engine.Poll();
+                await engine.UpdateAutoCreateLobby();
+                client.Session.phase = "None";
+                await engine.Poll();
+                Assert(client.Checks == 0 && client.Creates == 0, "skip busy connection without deferring creation: " + phase);
+            }
+        }
+        client = new LobbyClient { Occupied = true };
+        using (var engine = new Engine(() => client, prefs))
+        {
+            await engine.Poll();
+            Assert(client.Checks == 1 && client.Creates == 0, "existing party wins over a stale idle snapshot");
+            client.Gate = new TaskCompletionSource<bool>();
+            var check = engine.UpdateAutoCreateLobby();
+            await engine.UpdateAutoCreateLobby();
+            Assert(engine.CreatingLobby && client.Checks == 2, "concurrent lobby checks coalesce");
+            prefs.AutoCreateLobby = false;
+            await engine.UpdateAutoCreateLobby();
+            client.Gate.SetResult(true);
+            await check;
+            Assert(!engine.CreatingLobby && client.Creates == 0, "disabling during preflight cancels creation");
+
+            prefs.AutoCreateLobby = true;
+            client.Gate = new TaskCompletionSource<bool>();
+            check = engine.UpdateAutoCreateLobby();
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow, Flow = new Flow { phase = "Lobby" } });
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow, Deleted = true });
+            client.Gate.SetResult(true);
+            await check;
+            Assert(client.Creates == 0, "joining and leaving during preflight invalidates the original request");
+        }
+        client = new LobbyClient { Reject = true };
+        using (var engine = new Engine(() => client, prefs))
+        {
+            int errors = 0;
+            engine.Log = (text, error) => { if (error) errors++; };
+            await engine.Poll();
+            await engine.Poll();
+            Assert(client.Creates == 1 && errors == 1 && engine.Error == 0 && !engine.CreatingLobby,
+                "a rejected lobby is reported once without disconnecting or repeating");
         }
     }
 
@@ -969,7 +1182,7 @@ class Tests : Demo
             // Legacy settings.json without DelaySwap/DelayMinMs/DelayMaxMs defaults cleanly
             File.WriteAllText(config, "{\"Mayhem\":true,\"Aram\":true,\"Pinned\":true}");
             var legacy = Options.Read(config);
-            Assert(legacy.AutoAccept && legacy.Pinned && legacy.DelaySwap && !legacy.AutoReturn &&
+            Assert(legacy.AutoAccept && legacy.Pinned && legacy.DelaySwap && !legacy.AutoReturn && !legacy.AutoCreateLobby &&
                 legacy.DelayMinMs == 120 && legacy.DelayMaxMs == 200,
                 "legacy settings without delay fields default to true and 120/200");
             foreach (var pair in new[] { new { Mayhem=true, Aram=false }, new { Mayhem=false, Aram=true },
@@ -988,7 +1201,7 @@ class Tests : Demo
 
             File.WriteAllText(config, "{");
             var corrupt = Options.Read(config);
-            Assert(!corrupt.AutoAccept && corrupt.DelaySwap && !corrupt.AutoReturn &&
+            Assert(!corrupt.AutoAccept && corrupt.DelaySwap && !corrupt.AutoReturn && !corrupt.AutoCreateLobby &&
                 corrupt.DelayMinMs == 120 && corrupt.DelayMaxMs == 200,
                 "corrupt config fails closed with DelaySwap=true and 120/200");
         }
@@ -1055,14 +1268,18 @@ class Tests : Demo
             fail = false; await app.Poll(); Assert(app.Error == 0, "reconnected");
         }
 
+        TestLaunchCommand();
         await TestTlsScope();
         await TestWampFragmentationAndParsing();
         await TestWebSocketEventDrivenAndDegradation();
         await TestClickAfterInitialPhaseChange();
         await TestInitialPicks();
         await TestBenchCooldownReservationAndThrottle();
+        await TestEarlySwapTiming();
+        await TestSwapTiming();
         await TestAutoAcceptHumanDelayAndRevalidation();
         await TestLiveAcceptToggle();
+        await TestAutoCreateLobby();
         await TestAutoReturn();
         await TestEarlyReturn();
     }
@@ -1079,7 +1296,12 @@ class Tests : Demo
                     Assert(entry.id == 103 && entry.description == "阿狸", "HTTPS localized champion summary");
                     var png = client.Icon(entry.id).GetAwaiter().GetResult();
                     Assert(png.Length > 1000 && png[0] == 137, "HTTPS champion PNG");
-                    var engine = new Engine(() => client, new Options { AutoReturn = true });
+                    var engine = new Engine(() => client, new Options { AutoCreateLobby = true, AutoReturn = true });
+                    engine.Poll().GetAwaiter().GetResult();
+                    Assert(engine.Error == 0 && engine.Phase == "None", "HTTPS missing idle session handled");
+                    engine.Poll().GetAwaiter().GetResult();
+                    Assert(engine.Phase == "Lobby" && engine.Queue == 2400, "HTTPS created Mayhem lobby");
+                    Assert(!client.CanCreateLobby().GetAwaiter().GetResult(), "HTTPS busy phase prevents creation");
                     engine.Poll().GetAwaiter().GetResult();
                     Assert(engine.Error == 0 && engine.Phase == "ReadyCheck", "HTTPS ready check");
                     engine.Poll().GetAwaiter().GetResult();

@@ -28,9 +28,10 @@ namespace HexSwap
     }
     public class Flow
     {
+        public const int MayhemQueue = 2400;
         public string phase { get; set; }
         public GameData gameData { get; set; }
-        public static bool IsSupportedQueue(int id) { return id == 2400 || id == 450; }
+        public static bool IsSupportedQueue(int id) { return id == MayhemQueue || id == 450; }
         public int QueueId()
         {
             if (gameData == null || gameData.isCustomGame) return 0;
@@ -92,6 +93,8 @@ namespace HexSwap
     internal interface IClient : IDisposable
     {
         Task<Flow> GameFlow();
+        Task<bool> CanCreateLobby();
+        Task CreateMayhemLobby();
         Task<Selection> Select();
         Task<ReadyCheck> Ready();
         Task Accept();
@@ -314,6 +317,7 @@ namespace HexSwap
         readonly HttpClient http;
         readonly int port;
         readonly string authToken;
+        const string LobbyPath = "/lol-lobby/v2/lobby";
         const string ChampPath = "/lol-champ-select/v1/session";
         const string ReadyPath = "/lol-matchmaking/v1/ready-check";
 
@@ -428,10 +432,30 @@ namespace HexSwap
             }
         }
 
-        async Task Post(string path)
+        async Task Post(string path, HttpContent content = null)
         {
-            using (var response = await http.PostAsync(path, null).ConfigureAwait(false))
+            using (var response = await http.PostAsync(path, content).ConfigureAwait(false))
                 if (!response.IsSuccessStatusCode) throw new ClientError((int)response.StatusCode);
+        }
+
+        public async Task<bool> CanCreateLobby()
+        {
+            // The session can be missing even while the client is changing phases.
+            if (await Get<string>("/lol-gameflow/v1/gameflow-phase").ConfigureAwait(false) != "None")
+                return false;
+            using (var response = await http.GetAsync(LobbyPath).ConfigureAwait(false))
+            {
+                if (response.StatusCode == HttpStatusCode.NotFound) return true;
+                if (!response.IsSuccessStatusCode) throw new ClientError((int)response.StatusCode);
+                return false;
+            }
+        }
+
+        public async Task CreateMayhemLobby()
+        {
+            var body = new JavaScriptSerializer().Serialize(new { queueId = Flow.MayhemQueue });
+            using (var content = new StringContent(body, Encoding.UTF8, "application/json"))
+                await Post(LobbyPath, content).ConfigureAwait(false);
         }
 
         public Task<HeroInfo[]> Heroes() { return Get<HeroInfo[]>("/lol-game-data/assets/v1/champion-summary.json"); }

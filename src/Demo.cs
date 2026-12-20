@@ -7,9 +7,15 @@ namespace HexSwap
     internal class Demo : IClient
     {
         public int[] Heroes = {103,81,222,99,157,22,64,51,202,45,412};
-        public Flow Session = new Flow {phase="ChampSelect", gameData=new GameData {queue=new QueueInfo {id=2400}}};
+        public Flow Session = new Flow {phase="ChampSelect", gameData=new GameData {queue=new QueueInfo {id=Flow.MayhemQueue}}};
         public ReadyCheck Check = new ReadyCheck {state="InProgress",playerResponse="None"};
         public virtual Task<Flow> GameFlow() { return Task.FromResult(Session); }
+        public virtual Task<bool> CanCreateLobby() { return Task.FromResult(Session.phase == "None"); }
+        public virtual Task CreateMayhemLobby()
+        {
+            Session = new Flow { phase = "Lobby", gameData = new GameData { queueId = Flow.MayhemQueue } };
+            return Task.FromResult(true);
+        }
         public virtual Task<Selection> Select()
         {
             return Task.FromResult(new Selection {

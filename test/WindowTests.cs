@@ -156,6 +156,8 @@ class WindowTests
         Check(w.ActualWidth==390 && w.ActualHeight==378 && input.ActualHeight==24);
         Check(((FrameworkElement)w.Content).LayoutTransform.Value.IsIdentity);
         CheckHit(w,input);
+        CheckHit(w,(CheckBox)w.FindName("AutoCreateLobby"));
+        CheckHit(w,(CheckBox)w.FindName("AutoReturn"));
         CheckHit(w,(Button)grid.Children[4]);
         Check(AutomationProperties.GetName((Button)grid.Children[0]).Contains("戈拉斯克"));
         Capture(w,"compact");
@@ -175,6 +177,211 @@ class WindowTests
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         Check(w.ActualWidth==466 && w.ActualHeight==528 && scroll.ScrollableHeight==0);
         Console.WriteLine("PASS compact mode keeps full-size inputs and both bench rows accessible");
+    }
+
+    static async Task TestSwapWait(App app, UniformGrid grid, long sent)
+    {
+        var engine=app.engine;
+        var w=app.window;
+        var tip=(TextBlock)w.FindName("Tip");
+        long now=sent+200;
+        engine.NowMs=()=>now;
+        engine.DelayAsync=(ms,ct)=>Task.Delay(System.Threading.Timeout.Infinite,ct);
+        UpdateBench(app,103,222,99,157,22,64,51,202,412,55);
+        var ready=(Button)grid.Children[1];
+        var cooling=(Button)grid.Children[9];
+        Check(!ready.IsEnabled && AutomationProperties.GetName(ready).Contains("暂不能换"));
+        Check(tip.Text.Contains("0.8 秒") && !tip.Text.Contains("立即换"));
+        CheckHit(w,cooling);
+        Check(AutomationProperties.GetName(cooling).Contains("预约换为"));
+        Capture(w,"swap-throttle");
+        var delay=(CheckBox)w.FindName("DelaySwap");
+        delay.IsChecked=false;
+        Check(!cooling.IsEnabled && !ready.IsEnabled && !tip.Text.Contains("预约"));
+        delay.IsChecked=true;
+        var reserved=engine.Swap(55);
+        Check(cooling.IsEnabled && engine.Reserved==55 && engine.ReservedDelayMs==180);
+        Check(!await engine.Swap(222) && engine.Reserved==55 && !reserved.IsCompleted);
+        Check(!await engine.Swap(55) && !await reserved && !engine.ReservedDelayMs.HasValue);
+        now=sent+999;
+        app.UpdateTimers(true);
+        Check(!ready.IsEnabled && tip.Text.Contains("0.1 秒"));
+        now=sent+1000;
+        app.UpdateTimers(true);
+        CheckHit(w,ready);
+        Check(AutomationProperties.GetName(ready).Contains("立即换为") && tip.Text.Contains("已就绪立即换"));
+        Console.WriteLine("PASS swap wait at 200/999/1000 ms, immediate mode, reserve and cancel during wait");
+    }
+
+    static async Task TestMissTiming(App app)
+    {
+        var w=app.window;
+        var engine=app.engine;
+        var grid=(UniformGrid)w.FindName("Bench");
+        var logs=(StackPanel)w.FindName("Logs");
+        long now=50000;
+        engine.NowMs=()=>now;
+        engine.DelayAsync=(ms,ct)=>Task.Delay(System.Threading.Timeout.Infinite,ct);
+        UpdateBench(app,103,222,99,157,22,64,51,202,412);
+        UpdateBench(app,103,222,99,157,22,64,51,202,412,55);
+        now+=2800;
+        var button=(Button)grid.Children[9];
+        button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        Check(engine.Reserved==55);
+        await Task.Delay(242);
+        now+=242;
+        UpdateBench(app,103,222,99,157,22,64,51,202,412);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        var last=(Grid)logs.Children[0];
+        var stamp=(TextBlock)last.Children[0];
+        var result=(TextBlock)last.Children[1];
+        Check(engine.Reserved==0 && !result.Text.Contains("242ms") && result.Text.Contains("冷却后 42ms"));
+        Check(result.Text.Contains("卡特琳娜") && result.ToolTip.ToString()==result.Text);
+        Check(stamp.Text.Length==12 && stamp.Text[8]=='.' && stamp.ActualWidth < result.Margin.Left);
+        Capture(w,"missed-reservation");
+        app.FitWorkArea(new Size(390,378));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Check(stamp.ActualWidth < result.Margin.Left && result.ActualWidth>=200);
+        Capture(w,"missed-compact");
+        UpdateBench(app,103,222,99,157,22,64,51,202,412,888);
+        var pending=engine.Swap(888);
+        now+=3169;
+        UpdateBench(app,103,222,99,157,22,64,51,202,412);
+        Check(!await pending);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        result=(TextBlock)((Grid)logs.Children[0]).Children[1];
+        Check(result.Text.StartsWith("未抢到（未发送）· 冷却后 169ms") && result.Text.Contains("戈拉斯克"));
+        Check(result.Focusable && ToolTipService.GetShowsToolTipOnKeyboardFocus(result)==true);
+        Check(new TextBlockAutomationPeer(result).GetName()==result.Text && result.ToolTip.ToString()==result.Text);
+        Capture(w,"long-miss");
+        engine.Log("请求失败 · HTTP 409 · 实际延迟 1000ms · "+app.heroes.Name(888),true);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        result=(TextBlock)((Grid)logs.Children[0]).Children[1];
+        var required=new TextBlock {Text="请求失败 · HTTP 409 · 实际延迟 1000ms · …",FontSize=result.FontSize,FontFamily=result.FontFamily};
+        required.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+        Check(required.DesiredSize.Width<=result.ActualWidth);
+        Capture(w,"long-failure");
+        app.FitWorkArea(new Size(1024,768));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Console.WriteLine("PASS compact history prioritizes send status, HTTP code and delay with keyboard access to full text");
+    }
+
+    static async Task TestReservationEdit(App app)
+    {
+        var w=app.window;
+        var engine=app.engine;
+        var tip=(TextBlock)w.FindName("Tip");
+        var logs=(StackPanel)w.FindName("Logs");
+        var min=(TextBox)w.FindName("DelayMin");
+        var max=(TextBox)w.FindName("DelayMax");
+        var toggle=(CheckBox)w.FindName("DelaySwap");
+        var bench=(UniformGrid)w.FindName("Bench");
+        var nextRandom=engine.NextRandom;
+        engine.NextRandom=(lo,hi)=>hi;
+        min.Text="120";
+        max.Text="200";
+        MoveFocus(max,toggle);
+        var initial=await new Demo { Heroes=new[] { engine.Current,888,222,99,157,22,64,51,202,412 } }.Select();
+        initial.timer.phase="BAN_PICK";
+        engine.HandleEvent(new ClientEvent { Kind=EventKind.Select, Deleted=true });
+        engine.HandleEvent(new ClientEvent { Kind=EventKind.Select, Select=initial });
+        var swap=engine.Swap(888);
+        min.Text="70";
+        max.Text="180";
+        MoveFocus(max,toggle);
+        Check(tip.Text.Contains("本次 +200ms") && ((TextBlock)((Grid)logs.Children[0]).Children[1]).Text.Contains("下次预约生效"));
+        app.FitWorkArea(new Size(390,378));
+        ((ScrollViewer)w.FindName("BenchScroll")).ScrollToTop();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Capture(w,"delay-edited");
+        CheckHit(w,(Button)bench.Children[0]);
+        var replacement=engine.Swap(222);
+        Check(!await swap && tip.Text.Contains("本次 +180ms") && engine.ReservedDelayMs==180);
+        engine.CancelReservation();
+        Check(!await replacement && !engine.ReservedDelayMs.HasValue);
+        min.Text="180";
+        MoveFocus(min,toggle);
+        engine.NextRandom=nextRandom;
+        app.FitWorkArea(new Size(1024,768));
+        Console.WriteLine("PASS current reservation keeps its delay, new settings apply to the next reservation");
+    }
+
+    static async Task TestLaunchButton(App app)
+    {
+        var w=app.window;
+        var engine=app.engine;
+        var button=(Button)w.FindName("Launch");
+        var reason=(TextBlock)w.FindName("Reason");
+        var logs=(StackPanel)w.FindName("Logs");
+        var hint=(TextBlock)w.FindName("Hint");
+        var history=(ScrollViewer)w.FindName("History");
+        Action click=()=>button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        Action<int> state=error=>{engine.Error=error;engine.Changed();};
+        state(-1);
+        Check(!button.IsVisible && app.LaunchGame==null);
+        int calls=0;
+        var gate=new TaskCompletionSource<LaunchResult>();
+        app.LaunchGame=()=>{calls++;return gate.Task;};
+        long now=100;
+        engine.NowMs=()=>now;
+        foreach(int error in new[]{-5,-2,-3,-4,-6,0})
+        {
+            state(error);
+            click();
+            Check(!button.IsVisible && calls==0);
+        }
+        state(-1);
+        CheckHit(w,button);
+        app.FitWorkArea(new Size(390,378));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        CheckHit(w,button);
+        Capture(w,"launch-compact");
+        app.FitWorkArea(new Size(1024,768));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        click();
+        click();
+        Check(calls==1 && !button.IsVisible && reason.Text.Contains("正在启动"));
+        gate.SetResult(LaunchResult.Requested);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        state(-1);
+        click();
+        Check(calls==1 && !button.IsVisible);
+        now+=90000;
+        state(-1);
+        CheckHit(w,button);
+        Check(((TextBlock)((Grid)logs.Children[0]).Children[1]).Text.Contains("尚未检测到游戏"));
+        Check(reason.Text.Contains("尚未检测到游戏") && hint.Text.Contains("更新"));
+        Check(AutomationProperties.GetLiveSetting(reason)==AutomationLiveSetting.Polite);
+        Capture(w,"launch-timeout");
+        app.FitWorkArea(new Size(390,378));
+        history.ScrollToBottom();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        foreach(var failure in new[]{LaunchResult.NotInstalled,LaunchResult.Failed,LaunchResult.Cancelled})
+        {
+            app.LaunchGame=()=>Task.FromResult(failure);
+            click();
+            state(-1);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            CheckHit(w,button);
+            Check(history.VerticalOffset>0);
+            if (failure==LaunchResult.NotInstalled)
+            {
+                Check(reason.Text.Contains("未找到 WeGame") && hint.Text.Contains("修复安装"));
+                Capture(w,"launch-failure-compact");
+            }
+            else if (failure==LaunchResult.Failed) Check(reason.Text.Contains("失败") && hint.Text.Contains("重试"));
+            else Check(reason.Text=="等待英雄联盟启动");
+        }
+        app.FitWorkArea(new Size(1024,768));
+        app.LaunchGame=()=>Task.FromResult(LaunchResult.AlreadyRunning);
+        click();
+        Check(!button.IsVisible && reason.Text.Contains("正在启动"));
+        state(0);
+        Check(!button.IsVisible && !reason.Text.Contains("正在启动"));
+        state(-1);
+        CheckHit(w,button);
+        Check(reason.Text=="等待英雄联盟启动");
+        Console.WriteLine("PASS launch visibility, pending request, debounce, timeout, recovery and reconnect");
     }
 
     sealed class Preview : Demo
@@ -198,6 +405,17 @@ class WindowTests
             demo.Session.phase=phase;
             engine.HandleEvent(new ClientEvent { Kind=EventKind.Flow, Flow=demo.Session });
         };
+        var autoCreate=(CheckBox)w.FindName("AutoCreateLobby");
+        flow("None");
+        autoCreate.IsChecked=true;
+        Check(demo.Session.phase=="Lobby" && demo.Session.QueueId()==2400);
+        await engine.Poll();
+        Check(reason.Text=="已在房间" && ((TextBlock)w.FindName("Phase")).Text=="海克斯大乱斗");
+        Capture(w,"created-lobby");
+        flow("None");
+        Check(demo.Session.phase=="None");
+        autoCreate.IsChecked=false;
+        Console.WriteLine("PASS idle toggle creates Mayhem lobby and respects leaving");
         accept.IsChecked=false;
         flow("ReadyCheck");
         Check(reason.Text.Contains("请在客户端"));
@@ -254,6 +472,7 @@ class WindowTests
         var w=app.window;
         w.ShowActivated=false;
         w.ShowInTaskbar=false;
+        w.WindowStartupLocation=WindowStartupLocation.Manual;
         w.Left=-9000;
         w.Top=-9000;
         int result=1;
@@ -275,19 +494,29 @@ class WindowTests
                 Check(tip.Text.Contains("可点击预约"));
                 var hero=(Button)grid.Children[0];
                 hero.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
-                Check(app.engine.Reserved==81 && app.engine.Current==103 && tip.Text.Contains("等待初选阶段结束"));
+                string plan="本次 +"+app.engine.ReservedDelayMs+"ms";
+                Check(app.engine.Reserved==81 && app.engine.Current==103 && tip.Text.Contains("等初选结束") && tip.Text.Contains(plan));
                 initial.timer=null;
                 app.engine.HandleEvent(new ClientEvent { Kind=EventKind.Select, Select=initial });
                 Check(app.engine.WaitingForInitialPicks && app.engine.Reserved==81);
                 Capture(w,"initial-pending");
                 var firstWait = System.Diagnostics.Stopwatch.StartNew();
                 await app.engine.Poll();
-                Check(!tip.Text.Contains("等待初选阶段结束") && app.engine.Reserved==81);
+                Check(!tip.Text.Contains("等初选结束") && app.engine.Reserved==81 && tip.Text.Contains(plan));
                 Capture(w,"initial-cooling");
                 while (app.engine.Current==103 && firstWait.ElapsedMilliseconds<5500) await Task.Delay(10);
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 Check(app.engine.Current==81 && firstWait.ElapsedMilliseconds>=3100);
+                var logRows=((StackPanel)w.FindName("Logs")).Children;
+                var resultText=((TextBlock)((Grid)logRows[0]).Children[1]).Text;
+                var planText=((TextBlock)((Grid)logRows[1]).Children[1]).Text;
+                Check(resultText.Contains("实际延迟") && !resultText.Contains("发送后") && !resultText.Contains("耗时"));
+                Check(planText.Contains("计划延迟") && !planText.Contains("等待"));
                 Console.WriteLine("PASS initial cooldown from FINALIZATION plus click delay " + firstWait.ElapsedMilliseconds + "ms");
+                Check(tip.Text.Contains("秒后可再次换人") && !grid.Children[1].IsEnabled);
+                Capture(w,"swap-wait");
+                while (!grid.Children[1].IsEnabled && firstWait.ElapsedMilliseconds<6000) await Task.Delay(10);
+                Check(grid.Children[1].IsEnabled);
                 Capture(w,"swapped");
 
                 var delayBox=(CheckBox)w.FindName("DelaySwap");
@@ -317,6 +546,14 @@ class WindowTests
                 try
                 {
                     var autoAccept=(CheckBox)w.FindName("AutoAccept");
+                    var autoCreate=(CheckBox)w.FindName("AutoCreateLobby");
+                    CheckHit(w,autoCreate);
+                    Check(autoCreate.IsChecked==false);
+                    var createToggle=(IToggleProvider)new CheckBoxAutomationPeer(autoCreate);
+                    createToggle.Toggle();
+                    Check(Options.Read(tempSettings).AutoCreateLobby && app.options.AutoAccept && !app.options.AutoReturn);
+                    createToggle.Toggle();
+                    Check(!Options.Read(tempSettings).AutoCreateLobby && app.engine.Phase=="ChampSelect");
                     CheckHit(w, autoAccept);
                     Check(autoAccept.IsChecked==true && w.FindName("Mayhem")==null && w.FindName("Aram")==null);
                     var acceptToggle=(IToggleProvider)new CheckBoxAutomationPeer(autoAccept);
@@ -385,7 +622,7 @@ class WindowTests
                     throw new Exception("Refreshing a different slot detached the pressed hero");
                 newHeroBtn.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-                Check(app.engine.Reserved==55 && tip.Text.Contains("已预约换为") &&
+                Check(app.engine.Reserved==55 && tip.Text.Contains("已预约") && tip.Text.Contains("本次 +180ms") &&
                     newHeroBtn.ToolTip.ToString().Contains("已预约"));
                 Capture(w,"reserved");
                 // Clicking reserved hero again cancels reservation
@@ -416,10 +653,16 @@ class WindowTests
                 Console.WriteLine("PASS WPF reservation survived roster updates and completed in " +
                     elapsed.ElapsedMilliseconds + "ms");
                 fakeNow += 1000;
+                long sent=app.engine.NowMs();
+                app.engine.NowMs=()=>sent;
                 var readyHero=grid.Children.OfType<Button>().Single(button => (int)button.Tag==81);
+                app.UpdateTimers(true);
+                CheckHit(w,readyHero);
                 readyHero.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
                 Check(app.engine.Current==81 && app.engine.Reserved==0 && app.engine.Pending==0);
+                Check(((TextBlock)((Grid)logRows[0]).Children[1]).Text=="已换到伊泽瑞尔");
                 Console.WriteLine("PASS WPF ready hero click bypasses configured reservation delay");
+                await TestSwapWait(app,grid,sent);
 
                 var pin=(ToggleButton)w.FindName("Pin");
                 var pinToggle=(IToggleProvider)new ToggleButtonAutomationPeer(pin);
@@ -431,6 +674,8 @@ class WindowTests
                 Check(!w.Topmost && pinToggle.ToggleState==ToggleState.Off);
                 Console.WriteLine("PASS pin exposes TogglePattern and changes angle");
                 await TestCompactWindow(app,grid);
+                await TestMissTiming(app);
+                await TestReservationEdit(app);
                 await TestUpdates(app,grid);
                 await TestMatchStatus(app,demo);
                 app.engine.Error=-3;
@@ -440,6 +685,7 @@ class WindowTests
                 ((TextBlock)w.FindName("Connection")).Text="未连接";
                 Capture(w,"offline");
                 Check(grid.Children.Count==0 && ((TextBlock)w.FindName("Current")).Text=="等待连接");
+                await TestLaunchButton(app);
                 Console.WriteLine("PASS WPF window, DelaySwap switch, reservation UI, bench, swap, switches, pin, disconnected state");
                 result=0;
             }
