@@ -122,16 +122,7 @@ namespace HexSwap
             pin.Unchecked += onPin;
             ButtonOf("Help").Click += delegate { Help(); };
             UpdatePin();
-            var autoCreate = Find<CheckBox>("AutoCreateLobby");
-            autoCreate.IsChecked = options.AutoCreateLobby;
-            RoutedEventHandler onCreateToggle = async delegate {
-                options.AutoCreateLobby = autoCreate.IsChecked == true;
-                Log(options.AutoCreateLobby ? "已开启海克斯大乱斗自动建房" : "已关闭海克斯大乱斗自动建房",false);
-                Save();
-                await engine.UpdateAutoCreateLobby();
-            };
-            autoCreate.Checked += onCreateToggle;
-            autoCreate.Unchecked += onCreateToggle;
+            ButtonOf("CreateLobby").Click += async delegate { await engine.CreateMayhemLobby(); };
             var autoAccept = Find<CheckBox>("AutoAccept");
             autoAccept.IsChecked = options.AutoAccept;
             RoutedEventHandler onAcceptToggle = async delegate {
@@ -311,7 +302,7 @@ namespace HexSwap
             MessageBox.Show(window,
                 "游戏未运行时，点击「启动英雄联盟」可通过 WeGame 启动国服客户端。如需登录、验证、选区或更新，请在 WeGame 中完成。\n\n" +
                 "仅支持海克斯大乱斗与普通大乱斗。两种模式共用「自动接受对局」开关。最小化仍有效，关闭窗口即可停止。\n\n" +
-                "「自动建海克斯房」默认关闭。连接客户端或打开开关时，若空闲且没有房间，尝试创建并进入海克斯大乱斗房间。手动退房后不会重建，也不会自动开始匹配。\n\n" +
+                "客户端已连接且空闲时，点击「创建海克斯房」可创建并进入海克斯大乱斗房间。已有队伍会保留，进房后请在客户端手动开始匹配。\n\n" +
                 "「自动返回房间」默认关闭。开启后，两种大乱斗从点赞页开始倒计时，3 秒后尝试回房，可能跳过点赞。没有点赞页时从战绩页开始。等待期间可关闭开关取消，不会自动开始匹配。\n\n" +
                 "开启「延迟换人」后，自己选完就能预约。即使我方 5 人已选完，也要等客户端确认初选阶段结束，首批候补英雄才统一开始 3 秒冷却。之后新上架的英雄单独计时。\n\n" +
                 "头像右下角显示剩余冷却秒数。冷却结束后点击立即换人。提前预约会在冷却后增加附加延迟（默认 120~200 毫秒，范围 0~1000 毫秒）。按回车或离开两个输入框保存。上下限相等时使用固定延迟。再次点击同一英雄可取消预约。关闭「延迟换人」后点击立即换人。两次请求至少间隔 1 秒。\n\n" +
@@ -404,6 +395,7 @@ namespace HexSwap
             bool starting = requestingLaunch || launchDeadline != 0;
             ButtonOf("Launch").Visibility = engine.Error == -1 && LaunchGame != null && !starting
                 ? Visibility.Visible : Visibility.Collapsed;
+            ButtonOf("CreateLobby").IsEnabled = engine.CanCreateLobby;
             UpdateEmptyMark();
             var reason = Label("Reason");
             bool hasProblem = launchProblem != null;

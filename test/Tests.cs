@@ -918,17 +918,17 @@ class Tests : Demo
         }
     }
 
-    static async Task TestAutoCreateLobby()
+    static async Task TestCreateLobby()
     {
         var client = new LobbyClient();
         var prefs = new Options { AutoAccept = false };
         using (var engine = new Engine(() => client, prefs))
         {
+            await engine.CreateMayhemLobby();
             await engine.Poll();
-            Assert(!prefs.AutoCreateLobby && client.Checks == 0, "no lobby queries until opted in");
-            prefs.AutoCreateLobby = true;
-            await engine.UpdateAutoCreateLobby();
-            Assert(client.Creates == 1 && engine.Phase == "None", "enabling while idle requests a lobby without assuming success");
+            Assert(engine.CanCreateLobby && client.Checks == 0, "connecting while idle waits for a click");
+            await engine.CreateMayhemLobby();
+            Assert(client.Creates == 1 && engine.Phase == "None", "click requests a lobby without assuming success");
             engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow, Flow = client.Session });
             Assert(engine.Phase == "Lobby" && engine.Queue == 2400, "Mayhem lobby confirmed via flow event");
             client.Session = new Flow { phase = "None" };
@@ -939,9 +939,13 @@ class Tests : Demo
 
             client.Offline = true;
             await engine.Poll();
+            Assert(!engine.CanCreateLobby, "creation unavailable while disconnected");
+            await engine.CreateMayhemLobby();
             client.Offline = false;
             await engine.Poll();
-            Assert(client.Creates == 2, "reconnecting while idle creates once");
+            Assert(engine.CanCreateLobby && client.Checks == 1 && client.Creates == 1, "reconnecting does not create a lobby");
+            await engine.CreateMayhemLobby();
+            Assert(client.Creates == 2, "a new click can create another lobby after leaving");
         }
         foreach (var phase in new[] { "Lobby", "Matchmaking", "ReadyCheck", "ChampSelect", "InProgress", "EndOfGame", "Unknown" })
         {
@@ -950,7 +954,7 @@ class Tests : Demo
             using (var engine = new Engine(() => client, prefs))
             {
                 await engine.Poll();
-                await engine.UpdateAutoCreateLobby();
+                await engine.CreateMayhemLobby();
                 client.Session.phase = "None";
                 await engine.Poll();
                 Assert(client.Checks == 0 && client.Creates == 0, "skip busy connection without deferring creation: " + phase);
@@ -960,25 +964,17 @@ class Tests : Demo
         using (var engine = new Engine(() => client, prefs))
         {
             await engine.Poll();
+            await engine.CreateMayhemLobby();
             Assert(client.Checks == 1 && client.Creates == 0, "existing party wins over a stale idle snapshot");
             client.Gate = new TaskCompletionSource<bool>();
-            var check = engine.UpdateAutoCreateLobby();
-            await engine.UpdateAutoCreateLobby();
-            Assert(engine.CreatingLobby && client.Checks == 2, "concurrent lobby checks coalesce");
-            prefs.AutoCreateLobby = false;
-            await engine.UpdateAutoCreateLobby();
-            client.Gate.SetResult(true);
-            await check;
-            Assert(!engine.CreatingLobby && client.Creates == 0, "disabling during preflight cancels creation");
-
-            prefs.AutoCreateLobby = true;
-            client.Gate = new TaskCompletionSource<bool>();
-            check = engine.UpdateAutoCreateLobby();
+            var check = engine.CreateMayhemLobby();
+            await engine.CreateMayhemLobby();
+            Assert(engine.CreatingLobby && !engine.CanCreateLobby && client.Checks == 2, "ignore double clicks during lobby check");
             engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow, Flow = new Flow { phase = "Lobby" } });
             engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow, Deleted = true });
             client.Gate.SetResult(true);
             await check;
-            Assert(client.Creates == 0, "joining and leaving during preflight invalidates the original request");
+            Assert(engine.CanCreateLobby && client.Creates == 0, "joining and leaving during preflight invalidates the original request");
         }
         client = new LobbyClient { Reject = true };
         using (var engine = new Engine(() => client, prefs))
@@ -986,9 +982,13 @@ class Tests : Demo
             int errors = 0;
             engine.Log = (text, error) => { if (error) errors++; };
             await engine.Poll();
+            await engine.CreateMayhemLobby();
             await engine.Poll();
-            Assert(client.Creates == 1 && errors == 1 && engine.Error == 0 && !engine.CreatingLobby,
+            Assert(client.Creates == 1 && errors == 1 && engine.CanCreateLobby,
                 "a rejected lobby is reported once without disconnecting or repeating");
+            client.Reject = false;
+            await engine.CreateMayhemLobby();
+            Assert(client.Creates == 2 && client.Session.phase == "Lobby", "a new click retries a failed request");
         }
     }
 
@@ -1182,7 +1182,7 @@ class Tests : Demo
             // Legacy settings.json without DelaySwap/DelayMinMs/DelayMaxMs defaults cleanly
             File.WriteAllText(config, "{\"Mayhem\":true,\"Aram\":true,\"Pinned\":true}");
             var legacy = Options.Read(config);
-            Assert(legacy.AutoAccept && legacy.Pinned && legacy.DelaySwap && !legacy.AutoReturn && !legacy.AutoCreateLobby &&
+            Assert(legacy.AutoAccept && legacy.Pinned && legacy.DelaySwap && !legacy.AutoReturn &&
                 legacy.DelayMinMs == 120 && legacy.DelayMaxMs == 200,
                 "legacy settings without delay fields default to true and 120/200");
             foreach (var pair in new[] { new { Mayhem=true, Aram=false }, new { Mayhem=false, Aram=true },
@@ -1191,17 +1191,18 @@ class Tests : Demo
                 File.WriteAllText(config, new JavaScriptSerializer().Serialize(pair));
                 Assert(!Options.Read(config).AutoAccept, "legacy disabled queue keeps shared auto-accept off");
             }
-            File.WriteAllText(config, "{\"AutoAccept\":true,\"Mayhem\":false,\"Aram\":false,\"AutoReturn\":true}");
+            File.WriteAllText(config, "{\"AutoAccept\":true,\"Mayhem\":false,\"Aram\":false,\"AutoReturn\":true,\"AutoCreateLobby\":true}");
             var migrated = Options.Read(config);
             Assert(migrated.AutoAccept && migrated.AutoReturn, "shared switch overrides legacy fields");
             migrated.Save(config);
             string json = File.ReadAllText(config);
             Assert(json.Contains("AutoAccept") && !json.Contains("Mayhem") && !json.Contains("Aram"),
                 "saved settings only contain the shared accept switch");
+            Assert(!json.Contains("AutoCreateLobby"), "legacy auto-create setting is ignored and removed on save");
 
             File.WriteAllText(config, "{");
             var corrupt = Options.Read(config);
-            Assert(!corrupt.AutoAccept && corrupt.DelaySwap && !corrupt.AutoReturn && !corrupt.AutoCreateLobby &&
+            Assert(!corrupt.AutoAccept && corrupt.DelaySwap && !corrupt.AutoReturn &&
                 corrupt.DelayMinMs == 120 && corrupt.DelayMaxMs == 200,
                 "corrupt config fails closed with DelaySwap=true and 120/200");
         }
@@ -1279,7 +1280,7 @@ class Tests : Demo
         await TestSwapTiming();
         await TestAutoAcceptHumanDelayAndRevalidation();
         await TestLiveAcceptToggle();
-        await TestAutoCreateLobby();
+        await TestCreateLobby();
         await TestAutoReturn();
         await TestEarlyReturn();
     }
@@ -1296,9 +1297,10 @@ class Tests : Demo
                     Assert(entry.id == 103 && entry.description == "阿狸", "HTTPS localized champion summary");
                     var png = client.Icon(entry.id).GetAwaiter().GetResult();
                     Assert(png.Length > 1000 && png[0] == 137, "HTTPS champion PNG");
-                    var engine = new Engine(() => client, new Options { AutoCreateLobby = true, AutoReturn = true });
+                    var engine = new Engine(() => client, new Options { AutoReturn = true });
                     engine.Poll().GetAwaiter().GetResult();
                     Assert(engine.Error == 0 && engine.Phase == "None", "HTTPS missing idle session handled");
+                    engine.CreateMayhemLobby().GetAwaiter().GetResult();
                     engine.Poll().GetAwaiter().GetResult();
                     Assert(engine.Phase == "Lobby" && engine.Queue == 2400, "HTTPS created Mayhem lobby");
                     Assert(!client.CanCreateLobby().GetAwaiter().GetResult(), "HTTPS busy phase prevents creation");

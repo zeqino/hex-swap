@@ -34,7 +34,7 @@
    </Setter>
   </Style>
   <Style TargetType="Button" BasedOn="{StaticResource Action}"/>
-  <Style x:Key="LaunchAction" TargetType="Button">
+  <Style x:Key="PrimaryAction" TargetType="Button">
    <Setter Property="Cursor" Value="Hand"/>
    <Setter Property="Foreground" Value="{StaticResource ActionInk}"/>
    <Setter Property="Background" Value="{StaticResource Mint}"/>
@@ -53,6 +53,11 @@
         <Setter TargetName="Focus" Property="Padding" Value="2"/>
        </Trigger>
        <Trigger Property="IsPressed" Value="True"><Setter TargetName="B" Property="Background" Value="{StaticResource LaunchPressed}"/></Trigger>
+       <Trigger Property="IsEnabled" Value="False">
+        <Setter TargetName="B" Property="Background" Value="#2B4051"/>
+        <Setter Property="Foreground" Value="{StaticResource Dim}"/>
+        <Setter Property="Cursor" Value="Arrow"/>
+       </Trigger>
       </ControlTemplate.Triggers>
      </ControlTemplate>
     </Setter.Value>
@@ -206,8 +211,9 @@
      </StackPanel>
      <Border Grid.Column="2" BorderThickness="1,0,0,0" BorderBrush="#344857" VerticalAlignment="Center" Padding="15,0,0,0">
       <StackPanel>
-       <CheckBox x:Name="AutoCreateLobby" Content="自动建海克斯房"
-        ToolTip="连接客户端或开启此项时，若空闲且没有房间，创建并进入海克斯大乱斗房间。&#10;手动退房后不会重建，也不会自动开始匹配。"/>
+       <Button x:Name="CreateLobby" Content="创建海克斯房" Style="{StaticResource PrimaryAction}"
+        Height="27" Margin="0,0,0,2" FontWeight="Bold" ToolTipService.ShowOnDisabled="True"
+        ToolTip="客户端已连接且空闲时可创建海克斯大乱斗房间，进房后请手动开始匹配。"/>
        <CheckBox x:Name="AutoAccept" Content="自动接受对局"
         ToolTip="海克斯大乱斗和普通大乱斗匹配成功后，自动接受对局。"/>
        <CheckBox x:Name="AutoReturn" Content="自动返回房间"
@@ -249,7 +255,7 @@
      <TextBlock x:Name="Reason" FontSize="14" FontWeight="Bold" TextAlignment="Center" Text="正在连接客户端" AutomationProperties.LiveSetting="Polite"/>
      <TextBlock x:Name="Hint" MaxWidth="355" TextWrapping="Wrap" TextAlignment="Center" Margin="0,6,0,0" LineHeight="20" FontSize="12" Foreground="{StaticResource Dim}"/>
      <Button x:Name="Launch" Visibility="Collapsed" HorizontalAlignment="Center" Width="152" Height="34"
-      Margin="0,12,0,0" Style="{StaticResource LaunchAction}" FontWeight="Bold"
+      Margin="0,12,0,0" Style="{StaticResource PrimaryAction}" FontWeight="Bold"
       AutomationProperties.Name="启动英雄联盟" ToolTip="通过 WeGame 启动国服英雄联盟">
       <StackPanel Orientation="Horizontal">
        <Path Data="M0 0L9 6L0 12Z" VerticalAlignment="Center" Margin="0,0,9,0"

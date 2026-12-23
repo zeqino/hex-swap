@@ -16,7 +16,6 @@ namespace HexSwap
         public const int DelayLimitMinMs = 0;
         public const int DelayLimitMaxMs = 1000;
 
-        public bool AutoCreateLobby { get; set; }
         public bool AutoAccept { get; set; }
         public bool AutoReturn { get; set; }
         public bool Pinned { get; set; }
@@ -110,6 +109,10 @@ namespace HexSwap
         IClient client;
         int lobbyCheck;
         public bool CreatingLobby { get; private set; }
+        public bool CanCreateLobby
+        {
+            get { return !stopped && client != null && Error == 0 && Phase == "None" && !CreatingLobby; }
+        }
         public IHeroAssets Assets { get { return client as IHeroAssets; } }
         bool stopped, accepted, sendingAccept, initialPicksComplete, hasSwapped;
         int revision, attempts, reservationSeq;
@@ -213,25 +216,18 @@ namespace HexSwap
                 await AcceptFromEvent(Queue, null);
         }
 
-        // Only called on a new connection or an explicit toggle. Leaving a party
-        // also produces a None phase, which must never trigger another creation.
-        internal async Task UpdateAutoCreateLobby()
+        internal async Task CreateMayhemLobby()
         {
-            if (!settings.AutoCreateLobby)
-            {
-                lobbyCheck++;
-                return;
-            }
-            if (stopped || client == null || Error != 0 || Phase != "None" || CreatingLobby) return;
+            if (!CanCreateLobby) return;
 
             var connection = client;
-            int check = ++lobbyCheck;
+            int check = lobbyCheck;
             CreatingLobby = true;
             StatusChanged();
             try
             {
                 bool available = await connection.CanCreateLobby();
-                if (stopped || connection != client || check != lobbyCheck || !settings.AutoCreateLobby) return;
+                if (stopped || connection != client || check != lobbyCheck) return;
                 if (!available)
                 {
                     Log("已有房间或客户端忙，已跳过建房", false);
@@ -263,6 +259,7 @@ namespace HexSwap
             int queue = flow == null ? 0 : flow.QueueId();
             string phase = flow == null ? "None" : flow.phase ?? "None";
             long id = flow == null || flow.gameData == null ? 0 : flow.gameData.gameId;
+            // Even a brief phase change invalidates a pending lobby request.
             if (phase != "None") lobbyCheck++;
             // Honor and results share the same deadline for this match.
             if (queue != Queue || id != gameId || !IsReturnPhase(phase))
@@ -692,7 +689,6 @@ namespace HexSwap
                 if (phase == "ChampSelect" && Flow.IsSupportedQueue(queue))
                     select = await client.Select();
                 if (stopped || serial != revision) return;
-                bool justConnected = Error != 0;
                 Error = 0;
                 SetFlow(flow);
                 pendingSelect = null;
@@ -701,8 +697,6 @@ namespace HexSwap
                 if (phase == "ReadyCheck") await MaybeAccept(queue, null);
                 else ResetReadyCheck();
                 if (IsReturnPhase(phase)) await UpdateAutoReturn();
-                if (justConnected && phase == "None" && settings.AutoCreateLobby)
-                    await UpdateAutoCreateLobby();
             }
             catch (Exception ex)
             {

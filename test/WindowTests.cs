@@ -156,7 +156,7 @@ class WindowTests
         Check(w.ActualWidth==390 && w.ActualHeight==378 && input.ActualHeight==24);
         Check(((FrameworkElement)w.Content).LayoutTransform.Value.IsIdentity);
         CheckHit(w,input);
-        CheckHit(w,(CheckBox)w.FindName("AutoCreateLobby"));
+        CheckHit(w,(CheckBox)w.FindName("AutoAccept"));
         CheckHit(w,(CheckBox)w.FindName("AutoReturn"));
         CheckHit(w,(Button)grid.Children[4]);
         Check(AutomationProperties.GetName((Button)grid.Children[0]).Contains("戈拉斯克"));
@@ -387,6 +387,11 @@ class WindowTests
     sealed class Preview : Demo
     {
         public bool RejectReturn;
+        public TaskCompletionSource<bool> LobbyCheck;
+        public override Task<bool> CanCreateLobby()
+        {
+            return LobbyCheck == null ? base.CanCreateLobby() : LobbyCheck.Task;
+        }
         public override Task PlayAgain()
         {
             if (RejectReturn) throw new ClientError(409);
@@ -405,17 +410,29 @@ class WindowTests
             demo.Session.phase=phase;
             engine.HandleEvent(new ClientEvent { Kind=EventKind.Flow, Flow=demo.Session });
         };
-        var autoCreate=(CheckBox)w.FindName("AutoCreateLobby");
+        var create=(Button)w.FindName("CreateLobby");
         flow("None");
-        autoCreate.IsChecked=true;
+        Check(demo.Session.phase=="None" && new ButtonAutomationPeer(create).GetName()=="创建海克斯房");
+        CheckHit(w,create);
+        Capture(w,"create-lobby");
+        app.FitWorkArea(new Size(390,378));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        CheckHit(w,create);
+        demo.LobbyCheck=new TaskCompletionSource<bool>();
+        ((IInvokeProvider)new ButtonAutomationPeer(create)).Invoke();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Check(!create.IsEnabled && reason.Text.Contains("正在创建") && demo.Session.phase=="None");
+        demo.LobbyCheck.SetResult(true);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         Check(demo.Session.phase=="Lobby" && demo.Session.QueueId()==2400);
         await engine.Poll();
-        Check(reason.Text=="已在房间" && ((TextBlock)w.FindName("Phase")).Text=="海克斯大乱斗");
+        Check(!create.IsEnabled && reason.Text=="已在房间" && ((TextBlock)w.FindName("Phase")).Text=="海克斯大乱斗");
+        app.FitWorkArea(new Size(1024,768));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         Capture(w,"created-lobby");
         flow("None");
-        Check(demo.Session.phase=="None");
-        autoCreate.IsChecked=false;
-        Console.WriteLine("PASS idle toggle creates Mayhem lobby and respects leaving");
+        Check(create.IsEnabled && demo.Session.phase=="None");
+        Console.WriteLine("PASS manual lobby button, pending request, compact layout and leaving");
         accept.IsChecked=false;
         flow("ReadyCheck");
         Check(reason.Text.Contains("请在客户端"));
@@ -546,14 +563,7 @@ class WindowTests
                 try
                 {
                     var autoAccept=(CheckBox)w.FindName("AutoAccept");
-                    var autoCreate=(CheckBox)w.FindName("AutoCreateLobby");
-                    CheckHit(w,autoCreate);
-                    Check(autoCreate.IsChecked==false);
-                    var createToggle=(IToggleProvider)new CheckBoxAutomationPeer(autoCreate);
-                    createToggle.Toggle();
-                    Check(Options.Read(tempSettings).AutoCreateLobby && app.options.AutoAccept && !app.options.AutoReturn);
-                    createToggle.Toggle();
-                    Check(!Options.Read(tempSettings).AutoCreateLobby && app.engine.Phase=="ChampSelect");
+                    Check(!((Button)w.FindName("CreateLobby")).IsEnabled && app.engine.Phase=="ChampSelect");
                     CheckHit(w, autoAccept);
                     Check(autoAccept.IsChecked==true && w.FindName("Mayhem")==null && w.FindName("Aram")==null);
                     var acceptToggle=(IToggleProvider)new CheckBoxAutomationPeer(autoAccept);
@@ -683,6 +693,7 @@ class WindowTests
                 app.engine.Current=0;
                 app.engine.Changed();
                 ((TextBlock)w.FindName("Connection")).Text="未连接";
+                Check(!((Button)w.FindName("CreateLobby")).IsEnabled);
                 Capture(w,"offline");
                 Check(grid.Children.Count==0 && ((TextBlock)w.FindName("Current")).Text=="等待连接");
                 await TestLaunchButton(app);
