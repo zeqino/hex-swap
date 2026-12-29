@@ -33,6 +33,7 @@ namespace HexSwap
         readonly Window ownerWindow;
         readonly Func<MonitorBounds[]> getMonitors;
         readonly Func<PixelRect?> getOwnerRect;
+        readonly Func<Action<Window, PixelRect>> getApplyChildRect;
         internal readonly ScrollViewer BodyScroll;
         internal readonly Button CloseFooterButton;
         internal readonly TextBlock VersionBadge;
@@ -43,11 +44,13 @@ namespace HexSwap
             return found ?? fallback;
         }
 
-        public HelpWindow(Window owner, string versionTag, Func<MonitorBounds[]> getMonitors, Func<PixelRect?> getOwnerRect)
+        public HelpWindow(Window owner, string versionTag, Func<MonitorBounds[]> getMonitors, Func<PixelRect?> getOwnerRect,
+            Func<Action<Window, PixelRect>> getApplyChildRect = null)
         {
             ownerWindow = owner;
             this.getMonitors = getMonitors;
             this.getOwnerRect = getOwnerRect;
+            this.getApplyChildRect = getApplyChildRect;
 
             foreach (DictionaryEntry entry in owner.Resources)
                 Resources[entry.Key] = entry.Value;
@@ -297,7 +300,8 @@ namespace HexSwap
         internal void ClampToMonitor(bool centerOnOwner)
         {
             App.ClampChildWindow(this, ownerWindow, PreferredWidthDip, PreferredHeightDip,
-                MinWidthDip, MinHeightDip, getMonitors, getOwnerRect, centerOnOwner);
+                MinWidthDip, MinHeightDip, getMonitors, getOwnerRect, centerOnOwner,
+                getApplyChildRect != null ? getApplyChildRect() : null);
         }
     }
 }
