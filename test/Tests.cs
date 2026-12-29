@@ -130,6 +130,7 @@ class Tests : Demo
 
     sealed class FakeEventStream : IClientEventStream
     {
+        readonly object gate = new object();
         readonly Queue<TaskCompletionSource<ClientEvent>> waiters = new Queue<TaskCompletionSource<ClientEvent>>();
         readonly Queue<ClientEvent> buffered = new Queue<ClientEvent>();
         bool closed;
@@ -138,33 +139,62 @@ class Tests : Demo
 
         public void Push(ClientEvent ev)
         {
-            if (waiters.Count > 0) waiters.Dequeue().TrySetResult(ev);
-            else buffered.Enqueue(ev);
+            TaskCompletionSource<ClientEvent> waiter = null;
+            lock (gate)
+            {
+                if (waiters.Count > 0) waiter = waiters.Dequeue();
+                else buffered.Enqueue(ev);
+            }
+            if (waiter != null) waiter.TrySetResult(ev);
         }
         public void Close()
         {
-            closed = true;
-            while (waiters.Count > 0) waiters.Dequeue().TrySetResult(null);
+            List<TaskCompletionSource<ClientEvent>> pending = null;
+            lock (gate)
+            {
+                closed = true;
+                if (waiters.Count > 0)
+                {
+                    pending = new List<TaskCompletionSource<ClientEvent>>(waiters);
+                    waiters.Clear();
+                }
+            }
+            if (pending != null)
+                foreach (var w in pending) w.TrySetResult(null);
         }
         public void Fail(Exception ex)
         {
-            error = ex;
-            while (waiters.Count > 0) waiters.Dequeue().TrySetException(ex);
+            List<TaskCompletionSource<ClientEvent>> pending = null;
+            lock (gate)
+            {
+                error = ex;
+                if (waiters.Count > 0)
+                {
+                    pending = new List<TaskCompletionSource<ClientEvent>>(waiters);
+                    waiters.Clear();
+                }
+            }
+            if (pending != null)
+                foreach (var w in pending) w.TrySetException(ex);
         }
         public Task<ClientEvent> Next(CancellationToken token)
         {
-            if (error != null)
+            TaskCompletionSource<ClientEvent> tcs;
+            lock (gate)
             {
-                var ex = error; error = null;
-                var failed = new TaskCompletionSource<ClientEvent>();
-                failed.SetException(ex);
-                return failed.Task;
+                if (error != null)
+                {
+                    var ex = error; error = null;
+                    var failed = new TaskCompletionSource<ClientEvent>();
+                    failed.SetException(ex);
+                    return failed.Task;
+                }
+                if (buffered.Count > 0) return Task.FromResult(buffered.Dequeue());
+                if (closed) return Task.FromResult<ClientEvent>(null);
+                tcs = new TaskCompletionSource<ClientEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+                waiters.Enqueue(tcs);
             }
-            if (buffered.Count > 0) return Task.FromResult(buffered.Dequeue());
-            if (closed) return Task.FromResult<ClientEvent>(null);
-            var tcs = new TaskCompletionSource<ClientEvent>();
             token.Register(() => tcs.TrySetCanceled());
-            waiters.Enqueue(tcs);
             return tcs.Task;
         }
         public void Dispose()
@@ -1375,7 +1405,7 @@ class Tests : Demo
                 return tcs.Task;
             };
             var runTask = app.Run();
-            for (int i = 0; i < 40 && !app.Accepting; i++) await Task.Delay(10);
+            for (int i = 0; i < 100 && (!app.UsingEvents || !app.Accepting); i++) await Task.Delay(10);
             Assert(app.UsingEvents && app.Accepting && app.Phase == "ReadyCheck",
                 "M-3: WS connected and auto-accept started without blocking");
 
@@ -1384,7 +1414,7 @@ class Tests : Demo
                 Kind = EventKind.Flow,
                 Flow = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } }
             });
-            for (int i = 0; i < 40 && app.Phase != "ChampSelect"; i++) await Task.Delay(10);
+            for (int i = 0; i < 100 && (app.Phase != "ChampSelect" || app.Accepting); i++) await Task.Delay(10);
             Assert(app.Phase == "ChampSelect" && !app.Accepting,
                 "M-3: WS event consumed immediately while initial auto-accept delay was active");
             app.Dispose();

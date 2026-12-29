@@ -333,7 +333,8 @@ namespace HexSwap
         }
         public int[] Bench = new int[0];
         public string Phase = "";
-        public bool UsingEvents { get; private set; }
+        volatile bool usingEvents;
+        public bool UsingEvents { get { return usingEvents; } }
         public Action Changed = delegate {};
         public Action<string, bool> Log = delegate {};
         public Func<int, string> Name = id => "#" + id;
@@ -1550,7 +1551,6 @@ namespace HexSwap
 
                         if (stream != null)
                         {
-                            UsingEvents = true;
                             try
                             {
                                 // Pull initial snapshot via HTTP once subscribed without blocking WS consumption,
@@ -1572,6 +1572,8 @@ namespace HexSwap
                                     if (stopped || client == null) break;
                                     if (!nextEvent.IsCompleted) break;
                                 }
+                                if (!streamClosed && !stopped && client != null)
+                                    usingEvents = true;
                                 while (!streamClosed && !stopped && client != null)
                                 {
                                     ClientEvent ev = await nextEvent;
@@ -1584,7 +1586,7 @@ namespace HexSwap
                             catch (Exception) { }
                             finally
                             {
-                                UsingEvents = false;
+                                usingEvents = false;
                                 stream.Dispose();
                             }
 
