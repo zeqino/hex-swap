@@ -59,6 +59,7 @@ namespace HexSwap
         readonly Action onChanged;
         readonly Func<MonitorBounds[]> getMonitors;
         readonly Func<PixelRect?> getOwnerRect;
+        readonly Func<Action<Window, PixelRect>> getApplyChildRect;
         readonly DispatcherTimer searchDebounceTimer = new DispatcherTimer();
         readonly DispatcherTimer clearConfirmTimer = new DispatcherTimer();
         readonly Dictionary<int, List<Border>> portraitBorders = new Dictionary<int, List<Border>>();
@@ -109,7 +110,8 @@ namespace HexSwap
         }
 
         public WishlistWindow(Window owner, Options options, HeroCatalog heroes, Engine engine, Action onChanged,
-            Func<MonitorBounds[]> getMonitors = null, Func<PixelRect?> getOwnerRect = null)
+            Func<MonitorBounds[]> getMonitors = null, Func<PixelRect?> getOwnerRect = null,
+            Func<Action<Window, PixelRect>> getApplyChildRect = null)
         {
             ownerWindow = owner;
             this.options = options;
@@ -118,6 +120,7 @@ namespace HexSwap
             this.onChanged = onChanged;
             this.getMonitors = getMonitors;
             this.getOwnerRect = getOwnerRect;
+            this.getApplyChildRect = getApplyChildRect;
 
             foreach (DictionaryEntry entry in owner.Resources)
                 Resources[entry.Key] = entry.Value;
@@ -522,7 +525,8 @@ namespace HexSwap
         internal void ClampToMonitor(bool centerOnOwner)
         {
             App.ClampChildWindow(this, ownerWindow, PreferredWidthDip, PreferredHeightDip,
-                MinWidthDip, MinHeightDip, getMonitors, getOwnerRect, centerOnOwner);
+                MinWidthDip, MinHeightDip, getMonitors, getOwnerRect, centerOnOwner,
+                getApplyChildRect != null ? getApplyChildRect() : null);
         }
 
         void OnClearAllClicked()

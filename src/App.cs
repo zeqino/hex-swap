@@ -68,6 +68,7 @@ namespace HexSwap
         internal Func<MonitorBounds[]> GetMonitors;
         internal Func<PixelRect?> GetWindowPixelRect;
         internal Action<PixelRect> ApplyWindowPixelRect;
+        internal Action<Window, PixelRect> ApplyChildPixelRect { get; set; }
         internal Action SendToBottom;
         internal IUpdater UpdaterClient;
         internal Action<string> OpenBrowser;
@@ -583,7 +584,8 @@ namespace HexSwap
 
         internal static void ClampChildWindow(Window child, Window owner,
             double preferredWidthDip, double preferredHeightDip, double minWidthDip, double minHeightDip,
-            Func<MonitorBounds[]> getMonitors, Func<PixelRect?> getOwnerRect, bool centerOnOwner)
+            Func<MonitorBounds[]> getMonitors, Func<PixelRect?> getOwnerRect, bool centerOnOwner,
+            Action<Window, PixelRect> applyChildRect = null)
         {
             if (child == null) return;
             var monitors = getMonitors != null ? getMonitors() : EnumerateMonitors(owner ?? child);
@@ -621,7 +623,11 @@ namespace HexSwap
             child.Height = unscaledH * scale;
 
             var hwnd = new System.Windows.Interop.WindowInteropHelper(child).Handle;
-            if (hwnd != IntPtr.Zero)
+            if (applyChildRect != null)
+            {
+                applyChildRect(child, placed);
+            }
+            else if (hwnd != IntPtr.Zero)
             {
                 SetWindowPos(hwnd, IntPtr.Zero, placed.Left, placed.Top, placed.Width, placed.Height,
                     SWP_NOZORDER | SWP_NOACTIVATE);
@@ -880,7 +886,8 @@ namespace HexSwap
                 Save();
                 engine.UpdateWishlist();
             }, () => GetMonitors != null ? GetMonitors() : EnumerateMonitors(window),
-               () => GetWindowPixelRect != null ? GetWindowPixelRect() : ReadWindowPixelRect());
+               () => GetWindowPixelRect != null ? GetWindowPixelRect() : ReadWindowPixelRect(),
+               () => ApplyChildPixelRect);
             panel.ShowActivated = window.ShowActivated;
             panel.Closed += delegate {
                 if (wishlistWindow == panel) wishlistWindow = null;
@@ -906,7 +913,8 @@ namespace HexSwap
             string versionTag = Updater.FormatVersionTag(Updater.GetCurrentAppVersion());
             var help = new HelpWindow(window, versionTag,
                 () => GetMonitors != null ? GetMonitors() : EnumerateMonitors(window),
-                () => GetWindowPixelRect != null ? GetWindowPixelRect() : ReadWindowPixelRect());
+                () => GetWindowPixelRect != null ? GetWindowPixelRect() : ReadWindowPixelRect(),
+                () => ApplyChildPixelRect);
             help.ShowActivated = window.ShowActivated;
             help.Closed += delegate {
                 if (helpWindow == help) helpWindow = null;

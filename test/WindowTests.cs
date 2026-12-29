@@ -890,25 +890,36 @@ class WindowTests
             // P1-3: Multi-monitor high-DPI child clamping adapts height on 1080p@200%
             var origMonitors = app.GetMonitors;
             var origRect = app.GetWindowPixelRect;
+            var origApplyChild = app.ApplyChildPixelRect;
             try
             {
+                PixelRect placedChild = default(PixelRect);
                 app.GetMonitors = () => new[] { new MonitorBounds(new PixelRect(0, 0, 1920, 1000), 192, 192) };
                 app.GetWindowPixelRect = () => new PixelRect(1200, 400, 1900, 960);
+                app.ApplyChildPixelRect = (child, rect) => placedChild = rect;
                 panel.ClampToMonitor(true);
-                Check(panel.Height <= 484 && panel.Height >= 340);
+                Check(panel.Height <= 484 && panel.Height >= 340 &&
+                    placedChild.Left >= 0 && placedChild.Top >= 0 &&
+                    placedChild.Right <= 1920 && placedChild.Bottom <= 1000 &&
+                    placedChild.Height == (int)Math.Round(panel.Height * 2.0));
             }
             finally
             {
                 app.GetMonitors = origMonitors;
                 app.GetWindowPixelRect = origRect;
+                app.ApplyChildPixelRect = origApplyChild;
                 panel.ClampToMonitor(true);
             }
 
             // P1-1: Verify search debounce works and SearchResultsPanel shows "ID N" (not "#N")
             string name81 = app.heroes.Name(81);
             panel.SearchBox.Text = name81;
-            await Task.Delay(120);
-            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var debounceSw = System.Diagnostics.Stopwatch.StartNew();
+            while (panel.SearchScroll.Visibility != Visibility.Visible && debounceSw.ElapsedMilliseconds < 1500)
+            {
+                await Task.Delay(25);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            }
             Check(panel.SearchScroll.Visibility == Visibility.Visible);
             var addEz = FindButtonByAutomationName(panel.SearchResultsPanel, "添加" + name81);
             Check(addEz != null && addEz.IsEnabled && addEz.Height >= 24);
@@ -1049,6 +1060,7 @@ class WindowTests
                 label222.Foreground == Brushes.White && reserved222.Visibility == Visibility.Collapsed);
 
             // Second-click ClearAll actually empties the wishlist cleanly
+            panel.ClearConfirmTimeoutMs = 3000;
             ((IInvokeProvider)new ButtonAutomationPeer(panel.ClearAllButton)).Invoke();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             Check(panel.IsClearConfirming);
@@ -1339,8 +1351,12 @@ class WindowTests
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             Check(banner.Visibility == Visibility.Visible && statusText.Text.Contains("已是最新版 v1.8.0") &&
                 nowBtn.Visibility == Visibility.Collapsed);
-            await Task.Delay(250);
-            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var dismissSw = System.Diagnostics.Stopwatch.StartNew();
+            while (banner.Visibility != Visibility.Collapsed && dismissSw.ElapsedMilliseconds < 1500)
+            {
+                await Task.Delay(25);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            }
             Check(banner.Visibility == Visibility.Collapsed);
             app.UpToDateAutoDismissMs = origDismissMs;
 
