@@ -127,6 +127,7 @@ Windows 免安装，下载后双击运行（支持多屏高分屏 `PerMonitorV2`
 - **构建发布版**：运行 `.\build.ps1`，在 `dist\HexSwap.exe` 生成单文件可执行程序（嵌入图标与 `PerMonitorV2` 清单，开启 `/warn:4`）。
 - **运行完整测试**：运行 `.\build.ps1 -Test`，编译并执行单元测试与 WPF 窗口自动化测试。测试产物全部隔离输出至 `output\`，不会覆盖 `dist\HexSwap.exe`。
 - **可选 HTTPS 联调测试**：在已安装 Node.js 与 OpenSSL 的环境下，运行 `node test\fixture.js` 与 `node test\fixture.js --reject-early`，验证本地 HTTPS 传输、建房、换人与赛后回房重试流程（与游戏进程和用户设置完全隔离）。
+- **PR 自动预检**：向 `main` 提交 Pull Request 时，GitHub Actions（`.github/workflows/ci.yml`）会在合并前自动于 `windows-latest` 运行版本号一致性校验、`.NET` 编译与单元/WPF 窗口测试以及 Node.js 语法与 HTTPS 联调测试。
 - **自动发版**：合入 `main` 分支时，GitHub Actions（`.github/workflows/release.yml`）会自动校验 `src/App.cs` 与 `src/app.manifest` 的版本号一致性；若对应版本 tag 尚未发布，将自动运行全部测试、构建 `HexSwap.exe`、生成 `SHA256SUMS.txt` 并发布 GitHub Release（已有版本则自动跳过）。
 
 > [!TIP]

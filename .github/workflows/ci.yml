@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: Build and test
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: powershell
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check version consistency
+        run: .\scripts\release.ps1 -Action Check -SkipRemoteCheck
+
+      - name: Build and run .NET unit tests and WPF window tests
+        run: .\build.ps1 -Test
+
+      - name: Run Node.js syntax and HTTPS fixture tests
+        run: .\scripts\release.ps1 -Action TestFixture
