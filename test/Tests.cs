@@ -1731,27 +1731,45 @@ class Tests : Demo
             placed.Right <= 1280 && placed.Bottom <= 640,
             "small 200% DPI screen scales and clamps window fully inside work area");
 
-        // Child window clamping: docked owner at screen edge + 1080p@200% adaptive height
+        // Child window clamping: owner-constrained height on regular & compact windows + 1080p@200% + ultra-small 200%
         double childW, childH, childScale;
-        var ownerEdge = new PixelRect(1454, 512, 1920, 1040);
-        Assert(WindowPlacement.ResolveChild(428, 528, 360, 340, ownerEdge, primaryOnly,
+        var ownerEdge = new PixelRect(1454, 512, 1920, 1040); // 466x528 regular main window docked at bottom-right
+        Assert(WindowPlacement.ResolveChild(428, 460, 360, 340, ownerEdge, primaryOnly,
             out target, out childW, out childH, out childScale, out placed) &&
-            childScale == 1.0 && childW == 428 && childH == 528 &&
+            childScale == 1.0 && childW == 428 && childH == 460 &&
+            placed.Left >= ownerEdge.Left && placed.Right <= ownerEdge.Right &&
+            placed.Top >= ownerEdge.Top && placed.Bottom <= ownerEdge.Bottom &&
             placed.Left >= 0 && placed.Top >= 0 && placed.Right <= 1920 && placed.Bottom <= 1040,
-            "child window near right/bottom screen edge clamps cleanly inside work area");
+            "regular 466x528 child window stays centered inside owner bounds and monitor work area");
+
+        var ownerCompact = new PixelRect(300, 200, 690, 578); // 390x378 compact main window
+        Assert(WindowPlacement.ResolveChild(428, 460, 360, 340, ownerCompact, primaryOnly,
+            out target, out childW, out childH, out childScale, out placed) &&
+            childScale == 1.0 && childW == 374 && childH == 362 &&
+            placed.Left >= ownerCompact.Left && placed.Right <= ownerCompact.Right &&
+            placed.Top >= ownerCompact.Top && placed.Bottom <= ownerCompact.Bottom,
+            "compact 390x378 main window shrinks child to 374x362 so it never overflows owner vertically or horizontally");
+
+        // Dragged child keeps owner height cap while clamping near dragged anchor
+        var draggedAnchor = new PixelRect(1600, 700, 1974, 1062);
+        Assert(WindowPlacement.ResolveChild(428, 460, 360, 340, draggedAnchor, ownerCompact, primaryOnly,
+            out target, out childW, out childH, out childScale, out placed) &&
+            childScale == 1.0 && childW == 374 && childH == 362 &&
+            placed.Right <= 1920 && placed.Bottom <= 1040,
+            "dragged child window preserves owner size cap while clamping to monitor work area");
 
         var laptop200 = new[] { new MonitorBounds(new PixelRect(0, 0, 1920, 1000), 192, 192) };
-        Assert(WindowPlacement.ResolveChild(428, 528, 360, 340, new PixelRect(1200, 400, 1900, 960), laptop200,
+        Assert(WindowPlacement.ResolveChild(428, 460, 360, 340, new PixelRect(988, 0, 1920, 1000), laptop200,
             out target, out childW, out childH, out childScale, out placed) &&
-            childScale == 1.0 && childH <= 484 && placed.Top >= 0 && placed.Bottom <= 1000 &&
-            placed.Left >= 0 && placed.Right <= 1920,
-            "1080p@200% adapts child window height so title bar and bottom never clip off-screen");
+            childScale == 1.0 && childH == 460 && placed.Top >= 0 && placed.Bottom <= 1000 &&
+            placed.Left >= 988 && placed.Right <= 1920,
+            "1080p@200% adapts child window height inside owner and work area without clipping");
 
-        Assert(WindowPlacement.ResolveChild(428, 528, 360, 340, new PixelRect(200, 100, 800, 500), small200,
+        Assert(WindowPlacement.ResolveChild(428, 460, 360, 340, new PixelRect(200, 0, 860, 640), small200,
             out target, out childW, out childH, out childScale, out placed) &&
             childScale < 1.0 && placed.Left >= 0 && placed.Top >= 0 &&
-            placed.Right <= 1280 && placed.Bottom <= 640,
-            "ultra-small 200% screen scales child window proportionally inside work area");
+            placed.Right <= 1280 && placed.Bottom <= 640 && placed.Height <= 640,
+            "ultra-small 200% screen scales child window proportionally inside owner and work area");
 
         Assert(WindowPlacement.IsMinimizedCoordinate(-32000, -32000) &&
             !WindowPlacement.IsMinimizedCoordinate(-1920, 100),

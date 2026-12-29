@@ -21,7 +21,7 @@ namespace HexSwap
         const double SearchRowHeight = 36.0;
         const double SearchRowGap = 4.0;
         internal const double PreferredWidthDip = 428.0;
-        internal const double PreferredHeightDip = 528.0;
+        internal const double PreferredHeightDip = 460.0;
         internal const double MinWidthDip = 360.0;
         internal const double MinHeightDip = 340.0;
 
@@ -78,6 +78,7 @@ namespace HexSwap
         internal readonly Button BrowseButton;
         internal readonly TextBlock SearchPlaceholder;
         internal readonly ScrollViewer SearchScroll;
+        internal readonly ScrollViewer WishlistScroll;
         internal readonly Border SearchDivider;
         internal readonly CheckBox AutoToggle;
         internal readonly StackPanel SearchResultsPanel;
@@ -87,6 +88,14 @@ namespace HexSwap
         internal readonly Button ClearAllButton;
         internal readonly Border PausedBanner;
         internal readonly Button ResumeButton;
+        internal readonly Button CloseButton;
+
+        readonly RowDefinition titleRow;
+        readonly Grid titleBar;
+        readonly Border toggleSection;
+        readonly StackPanel searchSection;
+        readonly Grid listSection;
+        readonly RowDefinition listHeaderRow;
 
         readonly Brush mintBrush;
         readonly Brush dimBrush;
@@ -160,13 +169,14 @@ namespace HexSwap
             };
 
             var root = new Grid();
-            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(42) });
+            titleRow = new RowDefinition { Height = new GridLength(42) };
+            root.RowDefinitions.Add(titleRow);
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
             // Row 0: Title bar
-            var titleBar = new Grid { Name = "WishlistTitleBar", Background = Brushes.Transparent, Margin = new Thickness(16, 0, 6, 0) };
+            titleBar = new Grid { Name = "WishlistTitleBar", Background = Brushes.Transparent, Margin = new Thickness(16, 0, 6, 0) };
             var titleLeft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             titleLeft.Children.Add(new Ellipse { Width = 7, Height = 7, Fill = goldBrush, Margin = new Thickness(0, 0, 8, 0) });
             titleLeft.Children.Add(new TextBlock { Text = "英雄心愿单", FontWeight = FontWeights.Bold, FontSize = 14, VerticalAlignment = VerticalAlignment.Center });
@@ -175,7 +185,7 @@ namespace HexSwap
             titleLeft.Children.Add(CountLabel);
             titleBar.Children.Add(titleLeft);
 
-            var closeBtn = new Button
+            CloseButton = new Button
             {
                 Name = "WishlistClose",
                 Width = 36,
@@ -188,9 +198,9 @@ namespace HexSwap
                     Data = Geometry.Parse("M0 0L10 10M0 10L10 0")
                 }
             };
-            AutomationProperties.SetName(closeBtn, "关闭心愿单");
-            closeBtn.Click += delegate { Close(); };
-            titleBar.Children.Add(closeBtn);
+            AutomationProperties.SetName(CloseButton, "关闭心愿单");
+            CloseButton.Click += delegate { Close(); };
+            titleBar.Children.Add(CloseButton);
             titleBar.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 if (e.ButtonState == MouseButtonState.Pressed && Mouse.LeftButton == MouseButtonState.Pressed)
@@ -204,7 +214,7 @@ namespace HexSwap
             root.Children.Add(titleBar);
 
             // Row 1: Auto-wishlist switch & optional paused banner
-            var toggleSection = new Border
+            toggleSection = new Border
             {
                 Background = SurfaceBrush,
                 BorderBrush = DividerBrush,
@@ -286,7 +296,7 @@ namespace HexSwap
             root.Children.Add(toggleSection);
 
             // Row 2: Search & add heroes
-            var searchSection = new StackPanel { Margin = new Thickness(16, 10, 16, 4) };
+            searchSection = new StackPanel { Margin = new Thickness(16, 10, 16, 4) };
             var searchRow = new Grid();
             searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -427,8 +437,9 @@ namespace HexSwap
             root.Children.Add(searchSection);
 
             // Row 3: Ordered wishlist items
-            var listSection = new Grid { Margin = new Thickness(16, 4, 16, 12) };
-            listSection.RowDefinitions.Add(new RowDefinition { Height = new GridLength(30) });
+            listSection = new Grid { Margin = new Thickness(16, 4, 16, 12) };
+            listHeaderRow = new RowDefinition { Height = new GridLength(30) };
+            listSection.RowDefinitions.Add(listHeaderRow);
             listSection.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
             var listHeader = new Grid();
@@ -457,15 +468,16 @@ namespace HexSwap
             listSection.Children.Add(listHeader);
 
             WishlistItemsPanel = new StackPanel { Name = "WishlistItems" };
-            var listScroll = new ScrollViewer
+            WishlistScroll = new ScrollViewer
             {
+                Name = "WishlistScroll",
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
                 Content = WishlistItemsPanel
             };
-            listScroll.Resources.Add(typeof(ScrollBar), (Style)Resources["VerticalScroll"]);
-            Grid.SetRow(listScroll, 1);
-            listSection.Children.Add(listScroll);
+            WishlistScroll.Resources.Add(typeof(ScrollBar), (Style)Resources["VerticalScroll"]);
+            Grid.SetRow(WishlistScroll, 1);
+            listSection.Children.Add(WishlistScroll);
 
             EmptyLabel = new TextBlock
             {
@@ -522,11 +534,35 @@ namespace HexSwap
             Refresh();
         }
 
+        void ApplyResponsiveLayout(double unscaledWidth, double unscaledHeight)
+        {
+            bool compact = unscaledHeight < 420.0;
+            bool narrow = unscaledWidth < 400.0;
+            double rail = narrow ? 12.0 : 16.0;
+
+            titleRow.Height = new GridLength(compact ? 38.0 : 42.0);
+            titleBar.Margin = new Thickness(rail, 0, narrow ? 4.0 : 6.0, 0);
+            toggleSection.Padding = compact
+                ? new Thickness(rail, 6, rail, 7)
+                : new Thickness(rail, 8, rail, 10);
+            AutoToggle.Height = compact ? 26.0 : 29.0;
+            searchSection.Margin = compact
+                ? new Thickness(rail, 8, rail, 2)
+                : new Thickness(rail, 10, rail, 4);
+            SearchScroll.MaxHeight = (SearchRowHeight + SearchRowGap) * (compact ? 2 : 3);
+            SearchScroll.Margin = new Thickness(0, compact ? 6 : 8, 0, 0);
+            SearchDivider.Margin = new Thickness(0, compact ? 6 : 8, 0, 2);
+            listSection.Margin = compact
+                ? new Thickness(rail, 2, rail, 8)
+                : new Thickness(rail, 4, rail, 12);
+            listHeaderRow.Height = new GridLength(compact ? 26.0 : 30.0);
+        }
+
         internal void ClampToMonitor(bool centerOnOwner)
         {
             App.ClampChildWindow(this, ownerWindow, PreferredWidthDip, PreferredHeightDip,
                 MinWidthDip, MinHeightDip, getMonitors, getOwnerRect, centerOnOwner,
-                getApplyChildRect != null ? getApplyChildRect() : null);
+                getApplyChildRect != null ? getApplyChildRect() : null, ApplyResponsiveLayout);
         }
 
         void OnClearAllClicked()

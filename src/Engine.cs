@@ -205,7 +205,30 @@ namespace HexSwap
         public const double BaseHeightDip = 528.0;
         public const double MinUnscaledWidthDip = 390.0;
         public const double MinUnscaledHeightDip = 378.0;
+        public const double ChildOwnerInsetDip = 16.0;
         public const int MinimizedCoordinateThreshold = -30000;
+
+        static int FindNearestMonitorIndex(double x, double y, MonitorBounds[] monitors)
+        {
+            int bestIndex = -1;
+            double bestDistSq = double.PositiveInfinity;
+            for (int i = 0; i < monitors.Length; i++)
+            {
+                var work = monitors[i].WorkArea;
+                if (work.Width <= 0 || work.Height <= 0) continue;
+                double nx = Math.Max(work.Left, Math.Min(x, work.Right - 1));
+                double ny = Math.Max(work.Top, Math.Min(y, work.Bottom - 1));
+                double dx = x - nx;
+                double dy = y - ny;
+                double distSq = dx * dx + dy * dy;
+                if (distSq < bestDistSq)
+                {
+                    bestDistSq = distSq;
+                    bestIndex = i;
+                }
+            }
+            return bestIndex;
+        }
 
         public static bool IsMinimizedCoordinate(int x, int y)
         {
@@ -276,6 +299,16 @@ namespace HexSwap
             out MonitorBounds target, out double unscaledWidth, out double unscaledHeight,
             out double scale, out PixelRect placed)
         {
+            return ResolveChild(preferredWidthDip, preferredHeightDip, minWidthDip, minHeightDip,
+                ownerRect, ownerRect, monitors, out target, out unscaledWidth, out unscaledHeight,
+                out scale, out placed);
+        }
+
+        public static bool ResolveChild(double preferredWidthDip, double preferredHeightDip,
+            double minWidthDip, double minHeightDip, PixelRect anchorRect, PixelRect? ownerBounds,
+            MonitorBounds[] monitors, out MonitorBounds target, out double unscaledWidth,
+            out double unscaledHeight, out double scale, out PixelRect placed)
+        {
             target = default(MonitorBounds);
             unscaledWidth = preferredWidthDip;
             unscaledHeight = preferredHeightDip;
@@ -283,32 +316,29 @@ namespace HexSwap
             placed = default(PixelRect);
             if (monitors == null || monitors.Length == 0) return false;
 
-            double centerX = (ownerRect.Left + ownerRect.Right) / 2.0;
-            double centerY = (ownerRect.Top + ownerRect.Bottom) / 2.0;
-            int bestIndex = -1;
-            double bestDistSq = double.PositiveInfinity;
-            for (int i = 0; i < monitors.Length; i++)
-            {
-                var work = monitors[i].WorkArea;
-                if (work.Width <= 0 || work.Height <= 0) continue;
-                double nx = Math.Max(work.Left, Math.Min(centerX, work.Right - 1));
-                double ny = Math.Max(work.Top, Math.Min(centerY, work.Bottom - 1));
-                double dx = centerX - nx;
-                double dy = centerY - ny;
-                double distSq = dx * dx + dy * dy;
-                if (distSq < bestDistSq)
-                {
-                    bestDistSq = distSq;
-                    bestIndex = i;
-                }
-            }
+            double centerX = (anchorRect.Left + anchorRect.Right) / 2.0;
+            double centerY = (anchorRect.Top + anchorRect.Bottom) / 2.0;
+            int bestIndex = FindNearestMonitorIndex(centerX, centerY, monitors);
             if (bestIndex < 0) return false;
 
             target = monitors[bestIndex];
             double workW = target.WorkArea.Width * 96.0 / target.DpiX;
             double workH = target.WorkArea.Height * 96.0 / target.DpiY;
-            double availW = Math.Max(1.0, workW - 16.0);
-            double availH = Math.Max(1.0, workH - 16.0);
+            double availW = Math.Max(1.0, workW - ChildOwnerInsetDip);
+            double availH = Math.Max(1.0, workH - ChildOwnerInsetDip);
+
+            if (ownerBounds.HasValue && ownerBounds.Value.Width > 0 && ownerBounds.Value.Height > 0)
+            {
+                double ownerCx = (ownerBounds.Value.Left + ownerBounds.Value.Right) / 2.0;
+                double ownerCy = (ownerBounds.Value.Top + ownerBounds.Value.Bottom) / 2.0;
+                int ownerMonitorIndex = FindNearestMonitorIndex(ownerCx, ownerCy, monitors);
+                var ownerMonitor = ownerMonitorIndex >= 0 ? monitors[ownerMonitorIndex] : target;
+                double ownerW = ownerBounds.Value.Width * 96.0 / ownerMonitor.DpiX;
+                double ownerH = ownerBounds.Value.Height * 96.0 / ownerMonitor.DpiY;
+                availW = Math.Min(availW, Math.Max(1.0, ownerW - ChildOwnerInsetDip));
+                availH = Math.Min(availH, Math.Max(1.0, ownerH - ChildOwnerInsetDip));
+            }
+
             scale = Math.Min(1.0, Math.Min(availW / minWidthDip, availH / minHeightDip));
             if (scale <= 0 || double.IsNaN(scale) || double.IsInfinity(scale)) scale = 1.0;
             unscaledWidth = Math.Min(preferredWidthDip, availW / scale);
