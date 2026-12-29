@@ -22,14 +22,27 @@ namespace HexSwap
         public bool DelaySwap { get; set; }
         public int DelayMinMs { get; set; }
         public int DelayMaxMs { get; set; }
+        public double? WindowX { get; set; }
+        public double? WindowY { get; set; }
         public Options()
         {
             AutoAccept = true;
+            Pinned = true;
             DelaySwap = true;
             DelayMinMs = DefaultDelayMinMs;
             DelayMaxMs = DefaultDelayMaxMs;
         }
         public bool CanAutoAccept(int queue) { return AutoAccept && Flow.IsSupportedQueue(queue); }
+
+        static bool IsValidCoordinate(double? value)
+        {
+            return value.HasValue && !double.IsNaN(value.Value) && !double.IsInfinity(value.Value);
+        }
+
+        public bool HasWindowPosition()
+        {
+            return IsValidCoordinate(WindowX) && IsValidCoordinate(WindowY);
+        }
 
         public void Normalize()
         {
@@ -42,6 +55,16 @@ namespace HexSwap
                 int swap = DelayMinMs;
                 DelayMinMs = DelayMaxMs;
                 DelayMaxMs = swap;
+            }
+            if (!HasWindowPosition())
+            {
+                WindowX = null;
+                WindowY = null;
+            }
+            else
+            {
+                WindowX = Math.Round(WindowX.Value);
+                WindowY = Math.Round(WindowY.Value);
             }
         }
 
@@ -92,6 +115,109 @@ namespace HexSwap
                     catch (Exception) { }
                 }
             }
+        }
+    }
+
+    internal struct PixelRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+        public int Width { get { return Right - Left; } }
+        public int Height { get { return Bottom - Top; } }
+        public PixelRect(int left, int top, int right, int bottom)
+        {
+            Left = left;
+            Top = top;
+            Right = right;
+            Bottom = bottom;
+        }
+    }
+
+    internal struct MonitorBounds
+    {
+        public PixelRect WorkArea;
+        public uint DpiX;
+        public uint DpiY;
+        public MonitorBounds(PixelRect workArea, uint dpiX, uint dpiY)
+        {
+            WorkArea = workArea;
+            DpiX = dpiX > 0 ? dpiX : 96;
+            DpiY = dpiY > 0 ? dpiY : 96;
+        }
+    }
+
+    internal static class WindowPlacement
+    {
+        public const double BaseWidthDip = 466.0;
+        public const double BaseHeightDip = 528.0;
+        public const double MinUnscaledWidthDip = 390.0;
+        public const double MinUnscaledHeightDip = 378.0;
+        public const int MinimizedCoordinateThreshold = -30000;
+
+        public static bool IsMinimizedCoordinate(int x, int y)
+        {
+            return x <= MinimizedCoordinateThreshold && y <= MinimizedCoordinateThreshold;
+        }
+
+        public static void ComputeLogicalSize(double workWidthDip, double workHeightDip,
+            out double unscaledWidth, out double unscaledHeight, out double scale)
+        {
+            scale = Math.Min(1.0, Math.Min(workWidthDip / MinUnscaledWidthDip, workHeightDip / MinUnscaledHeightDip));
+            if (scale <= 0 || double.IsNaN(scale) || double.IsInfinity(scale)) scale = 1.0;
+            unscaledWidth = Math.Min(BaseWidthDip, workWidthDip / scale);
+            unscaledHeight = Math.Min(BaseHeightDip, workHeightDip / scale);
+        }
+
+        public static void ComputePhysicalSize(MonitorBounds monitor, out int widthPx, out int heightPx)
+        {
+            double workW = monitor.WorkArea.Width * 96.0 / monitor.DpiX;
+            double workH = monitor.WorkArea.Height * 96.0 / monitor.DpiY;
+            double unscaledW, unscaledH, scale;
+            ComputeLogicalSize(workW, workH, out unscaledW, out unscaledH, out scale);
+            widthPx = Math.Max(1, (int)Math.Round(unscaledW * scale * monitor.DpiX / 96.0));
+            heightPx = Math.Max(1, (int)Math.Round(unscaledH * scale * monitor.DpiY / 96.0));
+        }
+
+        public static bool Resolve(double savedX, double savedY, MonitorBounds[] monitors,
+            out MonitorBounds target, out PixelRect placed)
+        {
+            target = default(MonitorBounds);
+            placed = default(PixelRect);
+            if (monitors == null || monitors.Length == 0 ||
+                double.IsNaN(savedX) || double.IsInfinity(savedX) ||
+                double.IsNaN(savedY) || double.IsInfinity(savedY))
+                return false;
+
+            int bestIndex = -1;
+            double bestDistSq = double.PositiveInfinity;
+            for (int i = 0; i < monitors.Length; i++)
+            {
+                var work = monitors[i].WorkArea;
+                if (work.Width <= 0 || work.Height <= 0) continue;
+                double nx = Math.Max(work.Left, Math.Min(savedX, work.Right - 1));
+                double ny = Math.Max(work.Top, Math.Min(savedY, work.Bottom - 1));
+                double dx = savedX - nx;
+                double dy = savedY - ny;
+                double distSq = dx * dx + dy * dy;
+                if (distSq < bestDistSq)
+                {
+                    bestDistSq = distSq;
+                    bestIndex = i;
+                }
+            }
+            if (bestIndex < 0) return false;
+
+            target = monitors[bestIndex];
+            int physW, physH;
+            ComputePhysicalSize(target, out physW, out physH);
+            double maxLeft = Math.Max(target.WorkArea.Left, target.WorkArea.Right - physW);
+            double maxTop = Math.Max(target.WorkArea.Top, target.WorkArea.Bottom - physH);
+            int clampedX = (int)Math.Round(Math.Max(target.WorkArea.Left, Math.Min(savedX, maxLeft)));
+            int clampedY = (int)Math.Round(Math.Max(target.WorkArea.Top, Math.Min(savedY, maxTop)));
+            placed = new PixelRect(clampedX, clampedY, clampedX + physW, clampedY + physH);
+            return true;
         }
     }
 
@@ -166,6 +292,10 @@ namespace HexSwap
         public Func<int, string> Name = id => "#" + id;
         public bool Supported { get { return Flow.IsSupportedQueue(Queue); } }
         public bool WaitingForInitialPicks { get { return Phase == "ChampSelect" && Supported && !initialPicksComplete; } }
+        public static bool IsInGamePhase(string phase)
+        {
+            return phase == "GameStart" || phase == "InProgress" || phase == "Reconnect";
+        }
 
         public Engine(Func<IClient> discover, Options settings)
         {

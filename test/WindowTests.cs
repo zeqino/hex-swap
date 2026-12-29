@@ -559,10 +559,254 @@ class WindowTests
         Capture(w,"return-failed");
         Console.WriteLine("PASS countdown, cancellation, return request, lobby and recovery states");
     }
+    static async Task TestWindowPositionMemory()
+    {
+        var tempSettings = Path.Combine(Path.GetFullPath("output"), "pos-settings-" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            // 1. Fresh launch with no saved position defaults to CenterScreen
+            var fresh = new App(true, new Demo(), tempSettings);
+            try
+            {
+                Check(!fresh.options.HasWindowPosition());
+                Check(fresh.window.WindowStartupLocation == WindowStartupLocation.CenterScreen);
+                Check(fresh.options.Pinned && fresh.window.Topmost);
+            }
+            finally { fresh.window.Close(); }
+
+            // 2. Drag/move persists physical coordinates and restart restores them directly
+            var app1 = new App(true, new Demo(), tempSettings);
+            var w1 = app1.window;
+            MonitorBounds[] monitors;
+            int targetX, targetY;
+            try
+            {
+                w1.ShowActivated = false;
+                w1.ShowInTaskbar = false;
+                var loaded1 = new TaskCompletionSource<bool>();
+                w1.Loaded += delegate { loaded1.TrySetResult(true); };
+                w1.Show();
+                await loaded1.Task;
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+                monitors = app1.GetMonitors();
+                Check(monitors.Length > 0);
+                var primary = monitors[0];
+                targetX = primary.WorkArea.Left + Math.Min(80, Math.Max(0, primary.WorkArea.Width - 500));
+                targetY = primary.WorkArea.Top + Math.Min(60, Math.Max(0, primary.WorkArea.Height - 560));
+                int physW, physH;
+                WindowPlacement.ComputePhysicalSize(primary, out physW, out physH);
+                app1.ApplyWindowPixelRect(new PixelRect(targetX, targetY, targetX + physW, targetY + physH));
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Check(app1.RecordWindowPosition(true));
+                var saved = Options.Read(tempSettings);
+                Check(saved.HasWindowPosition() && saved.WindowX == targetX && saved.WindowY == targetY);
+            }
+            finally { w1.Close(); }
+
+            // Restart reads saved coordinates and restores exact position (no CenterScreen)
+            var app2 = new App(true, new Demo(), tempSettings);
+            var w2 = app2.window;
+            try
+            {
+                Check(w2.WindowStartupLocation == WindowStartupLocation.Manual);
+                w2.ShowActivated = false;
+                w2.ShowInTaskbar = false;
+                var loaded2 = new TaskCompletionSource<bool>();
+                w2.Loaded += delegate { loaded2.TrySetResult(true); };
+                w2.Show();
+                await loaded2.Task;
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                var restoredRect = app2.GetWindowPixelRect();
+                Check(restoredRect.HasValue && restoredRect.Value.Left == targetX && restoredRect.Value.Top == targetY);
+
+                // 3. Minimizing or receiving -32000 coordinates never overwrites valid saved position
+                w2.WindowState = WindowState.Minimized;
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Check(!app2.RecordWindowPosition(true));
+            }
+            finally { w2.Close(); }
+            var afterMin = Options.Read(tempSettings);
+            Check(afterMin.HasWindowPosition() && afterMin.WindowX == targetX && afterMin.WindowY == targetY);
+
+            // Verify -32000 sentinel is rejected even if WindowState appears Normal
+            var sentinelApp = new App(true, new Demo(), tempSettings);
+            try
+            {
+                sentinelApp.GetWindowPixelRect = () => new PixelRect(-32000, -32000, -31534, -31472);
+                Check(!sentinelApp.RecordWindowPosition(true));
+                Check(sentinelApp.options.WindowX == targetX && sentinelApp.options.WindowY == targetY);
+            }
+            finally { sentinelApp.window.Close(); }
+
+            // 4. Out-of-bounds saved position automatically clamps into visible monitor work area
+            new Options { Pinned = true, WindowX = 99999, WindowY = 99999 }.Save(tempSettings);
+            var app3 = new App(true, new Demo(), tempSettings);
+            var w3 = app3.window;
+            try
+            {
+                Check(w3.WindowStartupLocation == WindowStartupLocation.Manual);
+                w3.ShowActivated = false;
+                w3.ShowInTaskbar = false;
+                var loaded3 = new TaskCompletionSource<bool>();
+                w3.Loaded += delegate { loaded3.TrySetResult(true); };
+                w3.Show();
+                await loaded3.Task;
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                var clampedRect = app3.GetWindowPixelRect();
+                Check(clampedRect.HasValue);
+                bool insideAnyMonitor = monitors.Any(m =>
+                    clampedRect.Value.Left >= m.WorkArea.Left &&
+                    clampedRect.Value.Top >= m.WorkArea.Top &&
+                    clampedRect.Value.Right <= m.WorkArea.Right &&
+                    clampedRect.Value.Bottom <= m.WorkArea.Bottom);
+                Check(insideAnyMonitor);
+            }
+            finally { w3.Close(); }
+
+            // 5. Mixed-DPI multi-monitor restore and unplugged-monitor clamping via virtual monitors
+            var dpiApp = new App(true, new Demo());
+            try
+            {
+                var left150 = new MonitorBounds(new PixelRect(-2560, 0, 0, 1380), 144, 144);
+                var main100 = new MonitorBounds(new PixelRect(0, 0, 1920, 1040), 96, 96);
+                var right200 = new MonitorBounds(new PixelRect(1920, 0, 5760, 2080), 192, 192);
+                PixelRect lastApplied = default(PixelRect);
+                dpiApp.GetMonitors = () => new[] { left150, main100, right200 };
+                dpiApp.ApplyWindowPixelRect = r => lastApplied = r;
+                dpiApp.options.WindowX = 2400;
+                dpiApp.options.WindowY = 300;
+                Check(dpiApp.RestoreWindowPosition());
+                Check(lastApplied.Left == 2400 && lastApplied.Top == 300 &&
+                    lastApplied.Width == 932 && lastApplied.Height == 1056);
+
+                // Simulate unplugging the 200% right monitor -> EnsureWindowOnScreen clamps onto 100% primary
+                dpiApp.GetMonitors = () => new[] { left150, main100 };
+                dpiApp.GetWindowPixelRect = () => lastApplied;
+                dpiApp.EnsureWindowOnScreen();
+                Check(lastApplied.Left == 1920 - 466 && lastApplied.Top == 300 &&
+                    lastApplied.Width == 466 && lastApplied.Height == 528);
+            }
+            finally { dpiApp.window.Close(); }
+
+            Console.WriteLine("PASS window position memory: center default, persist/restore, minimize guard, out-of-bounds & mixed-DPI clamping");
+        }
+        finally
+        {
+            if (File.Exists(tempSettings)) File.Delete(tempSettings);
+        }
+    }
+
+    static void TestSmartTopmost(App app, Preview demo)
+    {
+        var w = app.window;
+        var engine = app.engine;
+        var pin = (ToggleButton)w.FindName("Pin");
+        var pinAngle = (RotateTransform)w.FindName("PinAngle");
+        var hint = (TextBlock)w.FindName("Hint");
+        var pinToggle = (IToggleProvider)new ToggleButtonAutomationPeer(pin);
+        var tempSettings = Path.Combine(Path.GetFullPath("output"), "pin-settings-" + Guid.NewGuid().ToString("N") + ".json");
+        var originalSendToBottom = app.SendToBottom;
+        int bottomCalls = 0;
+        app.SendToBottom = () => bottomCalls++;
+        app.SettingsFile = tempSettings;
+        Action<string> flow = phase => {
+            engine.Error = 0;
+            demo.Session.phase = phase;
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow, Flow = demo.Session });
+        };
+        try
+        {
+            // Default preference is Pinned = true
+            flow("Lobby");
+            Check(app.options.Pinned && w.Topmost && pin.IsChecked == true &&
+                pinToggle.ToggleState == ToggleState.On && pinAngle.Angle == 0 && bottomCalls == 0);
+
+            // Enter GameStart -> auto-unpin + send to bottom once, keep user preference = true
+            flow("GameStart");
+            Check(!w.Topmost && app.options.Pinned && pin.IsChecked == true &&
+                app.IsTopmostSuppressed && bottomCalls == 1 && pinAngle.Angle == 35);
+            Check(pin.ToolTip.ToString().Contains("对局中已自动取消置顶") &&
+                hint.Text.Contains("对局中已自动取消置顶"));
+
+            // Continuing in-game phases or repeated refreshes must NOT call SendToBottom again
+            flow("InProgress");
+            flow("Reconnect");
+            engine.Changed();
+            engine.StatusChanged();
+            Check(!w.Topmost && app.options.Pinned && app.IsTopmostSuppressed && bottomCalls == 1);
+
+            // Returning to every non-game phase restores Topmost = true
+            foreach (string outPhase in new[] { "WaitingForStats", "PreEndOfGame", "EndOfGame",
+                "Lobby", "Matchmaking", "ReadyCheck", "ChampSelect", "None" })
+            {
+                flow(outPhase);
+                Check(w.Topmost && !app.IsTopmostSuppressed && pinAngle.Angle == 0 && bottomCalls == 1);
+                if (outPhase != "None")
+                {
+                    flow(outPhase == "Lobby" ? "Reconnect" : "InProgress");
+                    Check(!w.Topmost && app.IsTopmostSuppressed);
+                    bottomCalls = 1;
+                }
+            }
+
+            // Disconnecting during match also restores Topmost = true
+            flow("InProgress");
+            Check(!w.Topmost && app.IsTopmostSuppressed);
+            engine.Error = -1;
+            engine.Phase = "";
+            engine.Changed();
+            Check(w.Topmost && !app.IsTopmostSuppressed && pinAngle.Angle == 0);
+
+            // Manual toggle OFF persists and stays OFF during and after match
+            flow("Lobby");
+            int callsBefore = bottomCalls;
+            pinToggle.Toggle();
+            Check(!app.options.Pinned && !w.Topmost && pinToggle.ToggleState == ToggleState.Off &&
+                pinAngle.Angle == 35 && !Options.Read(tempSettings).Pinned);
+            flow("InProgress");
+            Check(!w.Topmost && !app.options.Pinned && !app.IsTopmostSuppressed &&
+                bottomCalls == callsBefore + 1 && !pin.ToolTip.ToString().Contains("对局中已自动取消置顶"));
+            foreach (string outPhase in new[] { "EndOfGame", "Lobby", "None" })
+            {
+                flow(outPhase);
+                Check(!w.Topmost && !app.options.Pinned);
+            }
+
+            // Enabling preference while in-game stays non-topmost during game and restores after
+            flow("InProgress");
+            callsBefore = bottomCalls;
+            pinToggle.Toggle();
+            Check(app.options.Pinned && Options.Read(tempSettings).Pinned &&
+                !w.Topmost && app.IsTopmostSuppressed && bottomCalls == callsBefore);
+            flow("EndOfGame");
+            Check(w.Topmost && !app.IsTopmostSuppressed && pinAngle.Angle == 0);
+
+            // Disabling preference while in-game cancels post-game restoration
+            flow("GameStart");
+            Check(!w.Topmost && app.IsTopmostSuppressed);
+            pinToggle.Toggle();
+            Check(!app.options.Pinned && !Options.Read(tempSettings).Pinned && !app.IsTopmostSuppressed);
+            flow("Lobby");
+            Check(!w.Topmost && !app.options.Pinned);
+
+            // Restore Pinned = true for subsequent tests
+            pinToggle.Toggle();
+            Check(w.Topmost && app.options.Pinned);
+            Console.WriteLine("PASS smart topmost: default pin, manual toggle persistence, in-game auto-unpin/sink, post-game & disconnect restore");
+        }
+        finally
+        {
+            app.SendToBottom = originalSendToBottom;
+            app.SettingsFile = null;
+            if (File.Exists(tempSettings)) File.Delete(tempSettings);
+        }
+    }
+
     [STAThread]
     static int Main()
     {
-        var application=new Application();
+        var application=new Application { ShutdownMode=ShutdownMode.OnMainWindowClose };
         var demo=new Preview();
         var app=new App(true,demo);
         var w=app.window;
@@ -755,13 +999,15 @@ class WindowTests
 
                 var pin=(ToggleButton)w.FindName("Pin");
                 var pinToggle=(IToggleProvider)new ToggleButtonAutomationPeer(pin);
-                pinToggle.Toggle();
                 Check(w.Topmost && pinToggle.ToggleState==ToggleState.On);
                 Check(((RotateTransform)w.FindName("PinAngle")).Angle==0);
                 Capture(w,"after");
                 pinToggle.Toggle();
                 Check(!w.Topmost && pinToggle.ToggleState==ToggleState.Off);
-                Console.WriteLine("PASS pin exposes TogglePattern and changes angle");
+                Check(((RotateTransform)w.FindName("PinAngle")).Angle==35);
+                pinToggle.Toggle();
+                Check(w.Topmost && pinToggle.ToggleState==ToggleState.On);
+                Console.WriteLine("PASS pin defaults on, exposes TogglePattern and changes angle");
                 await TestCompactWindow(app,grid);
                 await TestMissTiming(app);
                 await TestReservationEdit(app);
@@ -769,6 +1015,8 @@ class WindowTests
                 TestSingleInstanceMutex();
                 TestDelayInputSanitization(app);
                 await TestMatchStatus(app,demo);
+                TestSmartTopmost(app,demo);
+                await TestWindowPositionMemory();
                 app.engine.Error=-3;
                 app.engine.Bench=new int[0];
                 app.engine.Current=0;

@@ -187,9 +187,9 @@
      <TextBlock x:Name="Connection" Text="连接中" FontSize="12" Margin="6,0,0,0" Foreground="{StaticResource Gold}" VerticalAlignment="Center"/>
     </StackPanel>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Height="34">
-     <ToggleButton x:Name="Pin" Style="{StaticResource Action}" Width="40" ToolTip="窗口置顶" AutomationProperties.Name="窗口置顶">
+     <ToggleButton x:Name="Pin" Style="{StaticResource Action}" Width="40" ToolTip="已置顶（点击取消置顶，对局中自动取消并沉底）" AutomationProperties.Name="窗口置顶">
       <Path Style="{StaticResource HeaderIcon}" Data="M5 0H15M7 0L5 8 2 11H16L13 8 13 0M9 11V17" RenderTransformOrigin=".5,.5">
-       <Path.RenderTransform><RotateTransform x:Name="PinAngle" Angle="35"/></Path.RenderTransform>
+       <Path.RenderTransform><RotateTransform x:Name="PinAngle" Angle="0"/></Path.RenderTransform>
       </Path>
      </ToggleButton>
      <Button x:Name="Minimize" Width="40" ToolTip="最小化" AutomationProperties.Name="最小化"><Path Style="{StaticResource HeaderIcon}" Data="M0 1H13"/></Button>

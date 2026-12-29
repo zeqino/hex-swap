@@ -1600,6 +1600,107 @@ class Tests : Demo
         }
     }
 
+    static void TestWindowPlacementAndOptions()
+    {
+        var defaults = new Options();
+        Assert(defaults.Pinned && !defaults.HasWindowPosition() &&
+            !defaults.WindowX.HasValue && !defaults.WindowY.HasValue,
+            "defaults enable Pinned=true and leave window position unset");
+
+        // NaN, Infinity, and half-specified coordinates normalize back to unset (center)
+        var bad = new Options { WindowX = double.NaN, WindowY = 100 };
+        bad.Normalize();
+        Assert(!bad.HasWindowPosition() && !bad.WindowX.HasValue && !bad.WindowY.HasValue,
+            "Options.Normalize clears NaN window coordinates");
+        bad = new Options { WindowX = double.PositiveInfinity, WindowY = 200 };
+        bad.Normalize();
+        Assert(!bad.HasWindowPosition(), "Options.Normalize clears Infinity window coordinates");
+        bad = new Options { WindowX = 320, WindowY = null };
+        bad.Normalize();
+        Assert(!bad.HasWindowPosition() && !bad.WindowX.HasValue,
+            "Options.Normalize clears partial window coordinates");
+
+        string config = Path.GetTempFileName();
+        try
+        {
+            var custom = new Options { Pinned = false, WindowX = -1200.4, WindowY = 240.6 };
+            custom.Save(config);
+            var loaded = Options.Read(config);
+            Assert(!loaded.Pinned && loaded.HasWindowPosition() &&
+                loaded.WindowX == -1200 && loaded.WindowY == 241,
+                "Options saves and restores Pinned=false and rounded multi-monitor coordinates");
+
+            // Legacy settings without WindowX/WindowY or Pinned
+            File.WriteAllText(config, "{\"AutoAccept\":true,\"DelaySwap\":true}");
+            var legacyNoPin = Options.Read(config);
+            Assert(legacyNoPin.Pinned && !legacyNoPin.HasWindowPosition(),
+                "legacy settings without Pinned or window position default to Pinned=true and centered");
+
+            File.WriteAllText(config, "{\"AutoAccept\":true,\"Pinned\":false}");
+            var legacyUnpinned = Options.Read(config);
+            Assert(!legacyUnpinned.Pinned && !legacyUnpinned.HasWindowPosition(),
+                "legacy settings with Pinned=false preserve unpinned preference and centered startup");
+        }
+        finally { File.Delete(config); }
+
+        // Mixed-DPI multi-monitor placement: 150% left, 100% primary, 200% right
+        var left150 = new MonitorBounds(new PixelRect(-2560, 0, 0, 1380), 144, 144);
+        var primary100 = new MonitorBounds(new PixelRect(0, 0, 1920, 1040), 96, 96);
+        var right200 = new MonitorBounds(new PixelRect(1920, 0, 5760, 2080), 192, 192);
+        var allThree = new[] { left150, primary100, right200 };
+
+        MonitorBounds target;
+        PixelRect placed;
+        Assert(WindowPlacement.Resolve(-1200, 200, allThree, out target, out placed) &&
+            target.DpiX == 144 && placed.Left == -1200 && placed.Top == 200 &&
+            placed.Width == 699 && placed.Height == 792,
+            "mixed-DPI 150% left monitor restores exact physical pixels without drift");
+
+        Assert(WindowPlacement.Resolve(2400, 300, allThree, out target, out placed) &&
+            target.DpiX == 192 && placed.Left == 2400 && placed.Top == 300 &&
+            placed.Width == 932 && placed.Height == 1056,
+            "mixed-DPI 200% right monitor restores exact physical pixels without drift");
+
+        // Shared border x == 1920 selects right monitor [1920, 5760), not primary [0, 1920)
+        Assert(WindowPlacement.Resolve(1920, 100, allThree, out target, out placed) &&
+            target.DpiX == 192 && placed.Left == 1920 && placed.Top == 100,
+            "shared monitor boundary resolves to the monitor starting at that pixel");
+
+        // Unplugging right monitor clamps (2400, 300) into primary work area
+        var primaryOnly = new[] { primary100 };
+        Assert(WindowPlacement.Resolve(2400, 300, primaryOnly, out target, out placed) &&
+            placed.Left == 1920 - 466 && placed.Top == 300 &&
+            placed.Right <= primary100.WorkArea.Right && placed.Bottom <= primary100.WorkArea.Bottom,
+            "unplugged right monitor clamps saved position into primary working area");
+
+        // Unplugging left monitor and extreme out-of-bounds coordinates clamp cleanly without overflow
+        Assert(WindowPlacement.Resolve(-1200, 200, primaryOnly, out target, out placed) &&
+            placed.Left == 0 && placed.Top == 200,
+            "unplugged left monitor clamps saved position to primary left edge");
+
+        Assert(WindowPlacement.Resolve(1e12, -1e12, primaryOnly, out target, out placed) &&
+            placed.Left == 1920 - 466 && placed.Top == 0,
+            "extreme out-of-bounds coordinates clamp safely without integer overflow");
+
+        // Small high-DPI screen scales and clamps cleanly within work area
+        var small200 = new[] { new MonitorBounds(new PixelRect(0, 0, 1280, 640), 192, 192) };
+        Assert(WindowPlacement.Resolve(1000, 500, small200, out target, out placed) &&
+            placed.Left >= 0 && placed.Top >= 0 &&
+            placed.Right <= 1280 && placed.Bottom <= 640,
+            "small 200% DPI screen scales and clamps window fully inside work area");
+
+        Assert(WindowPlacement.IsMinimizedCoordinate(-32000, -32000) &&
+            !WindowPlacement.IsMinimizedCoordinate(-1920, 100),
+            "minimized sentinel (-32000, -32000) is rejected while left-monitor negative coords stay valid");
+
+        // In-game phase classification
+        foreach (string p in new[] { "GameStart", "InProgress", "Reconnect" })
+            Assert(Engine.IsInGamePhase(p), "in-game phase recognized: " + p);
+        foreach (string p in new[] { "WaitingForStats", "PreEndOfGame", "EndOfGame", "Lobby",
+            "Matchmaking", "ReadyCheck", "ChampSelect", "None", "", null })
+            Assert(!Engine.IsInGamePhase(p), "non-game phase not treated as in-game: " + (p ?? "<null>"));
+    }
+
     async Task Run()
     {
         var prefs = new Options();
@@ -1741,6 +1842,7 @@ class Tests : Demo
         await TestTransient404AndLobbyCheckInvalidation();
         await TestWsSubscribeTimeout();
         await TestBoundariesAndEdgeCases();
+        TestWindowPlacementAndOptions();
     }
 
     static void Main(string[] args)
