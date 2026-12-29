@@ -1,0 +1,53 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, test, and publish release
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: powershell
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check version consistency and release state
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: .\scripts\release.ps1 -Action Check -GitHubOutput $env:GITHUB_OUTPUT -GitHubStepSummary $env:GITHUB_STEP_SUMMARY
+
+      - name: Run .NET unit tests and WPF window tests
+        if: steps.check.outputs.should_release == 'true'
+        run: .\scripts\release.ps1 -Action TestDotNet
+
+      - name: Run Node.js syntax and HTTPS fixture tests
+        if: steps.check.outputs.should_release == 'true'
+        run: .\scripts\release.ps1 -Action TestFixture
+
+      - name: Build release binary and generate checksums and notes
+        if: steps.check.outputs.should_release == 'true'
+        run: .\scripts\release.ps1 -Action Package -Repository $env:GITHUB_REPOSITORY
+
+      - name: Publish GitHub Release
+        if: steps.check.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: .\scripts\release.ps1 -Action Publish -Repository $env:GITHUB_REPOSITORY -TargetSha $env:GITHUB_SHA -GitHubStepSummary $env:GITHUB_STEP_SUMMARY
