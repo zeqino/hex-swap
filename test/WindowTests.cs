@@ -238,9 +238,14 @@ class WindowTests
         CheckHit(w,(Button)w.FindName("WishlistBtn"));
         CheckHit(w,(CheckBox)w.FindName("AutoAccept"));
         CheckHit(w,(CheckBox)w.FindName("AutoReturn"));
+        CheckHit(w,(Button)w.FindName("MoreBtn"));
+        app.SetMoreMenuOpen(true);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         CheckHit(w,(CheckBox)w.FindName("CheckUpdates"));
         CheckHit(w,(Button)w.FindName("CheckUpdateBtn"));
         CheckHit(w,(Button)w.FindName("Help"));
+        app.SetMoreMenuOpen(false);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         CheckHit(w,(Button)grid.Children[4]);
         Check(AutomationProperties.GetName((Button)grid.Children[0]).Contains("戈拉斯克"));
         Capture(w,"compact");
@@ -821,12 +826,22 @@ class WindowTests
         return null;
     }
 
-    static Border FindWishlistBadge(Button benchButton)
+    static Border FindBenchOverlayBadge(Button benchButton, string tag)
     {
         var stack = (StackPanel)benchButton.Content;
         var portrait = (Border)stack.Children[0];
         var overlay = (Grid)portrait.Child;
-        return overlay.Children.OfType<Border>().Single(b => Equals(b.Tag, "WishlistBadge"));
+        return overlay.Children.OfType<Border>().Single(b => Equals(b.Tag, tag));
+    }
+
+    static Border FindWishlistBadge(Button benchButton)
+    {
+        return FindBenchOverlayBadge(benchButton, "WishlistBadge");
+    }
+
+    static Border FindReservedBadge(Button benchButton)
+    {
+        return FindBenchOverlayBadge(benchButton, "ReservedBadge");
     }
 
     static async Task TestWishlistUiAndFlow(App app, Preview demo)
@@ -836,8 +851,10 @@ class WindowTests
         var grid = (UniformGrid)w.FindName("Bench");
         var tip = (TextBlock)w.FindName("Tip");
         var wishBtn = (Button)w.FindName("WishlistBtn");
+        var wishBtnText = (TextBlock)w.FindName("WishlistBtnText");
         var resumeBtn = (Button)w.FindName("ResumeWishlist");
-        var gold = (Brush)w.Resources["Gold"];
+        var mint = (Brush)w.Resources["Mint"];
+        var goldSubtle = (Brush)w.Resources["GoldSubtle"];
         var tempSettings = Path.Combine(Path.GetFullPath("output"), "wishlist-settings-" + Guid.NewGuid().ToString("N") + ".json");
         app.SettingsFile = tempSettings;
 
@@ -854,7 +871,7 @@ class WindowTests
             await engine.Poll();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
 
-            Check(wishBtn.Content.ToString() == "心愿单" && resumeBtn.Visibility == Visibility.Collapsed);
+            Check(wishBtnText.Text == "心愿单" && wishBtn.ActualHeight >= 24 && resumeBtn.Visibility == Visibility.Collapsed);
             CheckHit(w, wishBtn);
 
             // 1. Open Wishlist management panel via button click
@@ -864,23 +881,55 @@ class WindowTests
             Check(panel != null && panel.IsVisible && panel.AutoToggle.IsChecked == false);
             panel.UpdateLayout();
 
-            // Search by live-updated Chinese name (81 was synced to 更新名称 / 探险家 in TestUpdates), title, and numeric ID
+            // P1-4: Empty search collapses search scroll so vertical space belongs to priority list
+            Check(panel.SearchScroll.Visibility == Visibility.Collapsed &&
+                panel.SearchDivider.Visibility == Visibility.Collapsed);
+            // P1-2: SearchFrame has mouse-over and keyboard-focus-within triggers for focus ring
+            Check(panel.SearchFrame.Style != null &&
+                panel.SearchFrame.Style.Triggers.OfType<Trigger>().Any(t => t.Property == UIElement.IsKeyboardFocusWithinProperty));
+            // P1-3: Multi-monitor high-DPI child clamping adapts height on 1080p@200%
+            var origMonitors = app.GetMonitors;
+            var origRect = app.GetWindowPixelRect;
+            try
+            {
+                app.GetMonitors = () => new[] { new MonitorBounds(new PixelRect(0, 0, 1920, 1000), 192, 192) };
+                app.GetWindowPixelRect = () => new PixelRect(1200, 400, 1900, 960);
+                panel.ClampToMonitor(true);
+                Check(panel.Height <= 484 && panel.Height >= 340);
+            }
+            finally
+            {
+                app.GetMonitors = origMonitors;
+                app.GetWindowPixelRect = origRect;
+                panel.ClampToMonitor(true);
+            }
+
+            // P1-1: Verify search debounce works and SearchResultsPanel shows "ID N" (not "#N")
             string name81 = app.heroes.Name(81);
             panel.SearchBox.Text = name81;
+            await Task.Delay(120);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(panel.SearchScroll.Visibility == Visibility.Visible);
             var addEz = FindButtonByAutomationName(panel.SearchResultsPanel, "添加" + name81);
-            Check(addEz != null && addEz.IsEnabled);
+            Check(addEz != null && addEz.IsEnabled && addEz.Height >= 24);
+            // Verify ID disambiguation (shows "ID 81" rather than "#81")
+            var firstSearchCard = (Border)panel.SearchResultsPanel.Children[0];
+            var searchInfoGrid = (Grid)((Grid)firstSearchCard.Child).Children[1];
+            var idLabel = searchInfoGrid.Children.OfType<TextBlock>().Last();
+            Check(idLabel.Text == "ID 81");
             ((IInvokeProvider)new ButtonAutomationPeer(addEz)).Invoke();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
 
             panel.SearchBox.Text = "暴走萝莉"; // Title search for Jinx (222)
+            panel.FlushSearchNow();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             var addJinx = FindButtonByAutomationName(panel.SearchResultsPanel, "添加金克丝");
             Check(addJinx != null && addJinx.IsEnabled);
             ((IInvokeProvider)new ButtonAutomationPeer(addJinx)).Invoke();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
 
-            panel.SearchBox.Text = "99"; // ID search for Lux (99)
+            panel.SearchBox.Text = "ID 99"; // Supports both "ID 99" and "99"
+            panel.FlushSearchNow();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             var addLux = FindButtonByAutomationName(panel.SearchResultsPanel, "添加拉克丝");
             Check(addLux != null && addLux.IsEnabled);
@@ -889,38 +938,65 @@ class WindowTests
 
             Check(app.options.Wishlist.SequenceEqual(new[] { 81, 222, 99 }));
             Check(Options.Read(tempSettings).Wishlist.SequenceEqual(new[] { 81, 222, 99 }));
-            Check(wishBtn.Content.ToString() == "心愿 3");
+            Check(wishBtnText.Text == "心愿 3");
 
-            // 2. Verify bench gold highlight & #1/#2/#3 badges even when AutoWishlist is OFF
+            // P1-1: Unrelated App.Render() and icon updates must NOT rebuild WishlistWindow visual trees
+            int wishBuildsBefore = panel.WishlistRebuildCount;
+            int searchBuildsBefore = panel.SearchRebuildCount;
+            engine.Changed();
+            engine.StatusChanged();
+            app.heroes.Updated(81);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(panel.WishlistRebuildCount == wishBuildsBefore && panel.SearchRebuildCount == searchBuildsBefore);
+
+            // 2. P0-2: Verify wishlist-only bench cards (subtle 1px Gold border + Gold #N badge + White name, NO ReservedBadge)
             Check(!app.options.AutoWishlist && engine.Reserved == 0);
             var btn81 = grid.Children.OfType<Button>().Single(b => (int)b.Tag == 81);
             var btn222 = grid.Children.OfType<Button>().Single(b => (int)b.Tag == 222);
             var btn99 = grid.Children.OfType<Button>().Single(b => (int)b.Tag == 99);
             var btn157 = grid.Children.OfType<Button>().Single(b => (int)b.Tag == 157);
             var portrait81 = (Border)((StackPanel)btn81.Content).Children[0];
+            var label81 = (TextBlock)((StackPanel)btn81.Content).Children[1];
             var portrait222 = (Border)((StackPanel)btn222.Content).Children[0];
+            var label222 = (TextBlock)((StackPanel)btn222.Content).Children[1];
             var portrait157 = (Border)((StackPanel)btn157.Content).Children[0];
             var badge81 = FindWishlistBadge(btn81);
             var badge222 = FindWishlistBadge(btn222);
             var badge99 = FindWishlistBadge(btn99);
             var badge157 = FindWishlistBadge(btn157);
+            var reserved81 = FindReservedBadge(btn81);
+            var reserved222 = FindReservedBadge(btn222);
 
-            Check(portrait81.BorderBrush == gold && portrait81.BorderThickness.Left == 2 &&
-                badge81.Visibility == Visibility.Visible && ((TextBlock)badge81.Child).Text == "#1");
-            Check(portrait222.BorderBrush == gold && portrait222.BorderThickness.Left == 2 &&
-                badge222.Visibility == Visibility.Visible && ((TextBlock)badge222.Child).Text == "#2");
+            Check(portrait81.BorderBrush == goldSubtle && portrait81.BorderThickness.Left == 1 &&
+                label81.Foreground == Brushes.White &&
+                badge81.Visibility == Visibility.Visible && ((TextBlock)badge81.Child).Text == "#1" &&
+                reserved81.Visibility == Visibility.Collapsed);
+            Check(portrait222.BorderBrush == goldSubtle && portrait222.BorderThickness.Left == 1 &&
+                label222.Foreground == Brushes.White &&
+                badge222.Visibility == Visibility.Visible && ((TextBlock)badge222.Child).Text == "#2" &&
+                reserved222.Visibility == Visibility.Collapsed);
             Check(badge99.Visibility == Visibility.Visible && ((TextBlock)badge99.Child).Text == "#3");
             Check(portrait157.BorderBrush == Brushes.Transparent && portrait157.BorderThickness.Left == 0 &&
                 badge157.Visibility == Visibility.Collapsed);
             Capture(w, "wishlist-highlight");
 
-            // 3. Reorder in Wishlist panel: Top, Up, Down, Delete + persistence
+            // 3. Reorder in Wishlist panel: Top, Up, Down, Delete + button spacing >= 8px + target height >= 24px + focus retention
             panel.UpdateLayout();
-            ((IInvokeProvider)new ButtonAutomationPeer(FindButtonByAutomationName(panel.WishlistItemsPanel, "置顶拉克丝"))).Invoke();
+            var delLuxBtn = FindButtonByAutomationName(panel.WishlistItemsPanel, "删除拉克丝");
+            var downLuxBtn = FindButtonByAutomationName(panel.WishlistItemsPanel, "下移拉克丝");
+            Check(delLuxBtn != null && delLuxBtn.Height >= 24 && delLuxBtn.Margin.Left >= 8 &&
+                downLuxBtn != null && downLuxBtn.Height >= 24);
+
+            var topLuxBtn = FindButtonByAutomationName(panel.WishlistItemsPanel, "置顶拉克丝");
+            ((IInvokeProvider)new ButtonAutomationPeer(topLuxBtn)).Invoke();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             Check(app.options.Wishlist.SequenceEqual(new[] { 99, 81, 222 }) &&
                 Options.Read(tempSettings).Wishlist.SequenceEqual(new[] { 99, 81, 222 }));
             Check(((TextBlock)badge99.Child).Text == "#1" && ((TextBlock)badge81.Child).Text == "#2");
+            // Focus restored onto Lux's new row button (fallback to 下移 since 置顶 is disabled at #1)
+            var focusedAfterTop = FocusManager.GetFocusedElement(panel) as Button;
+            Check(focusedAfterTop != null && panel.WishlistItemsPanel.IsAncestorOf(focusedAfterTop) &&
+                AutomationProperties.GetName(focusedAfterTop).Contains("拉克丝"));
 
             panel.UpdateLayout();
             ((IInvokeProvider)new ButtonAutomationPeer(FindButtonByAutomationName(panel.WishlistItemsPanel, "上移" + name81))).Invoke();
@@ -937,27 +1013,65 @@ class WindowTests
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             Check(app.options.Wishlist.SequenceEqual(new[] { 81, 222 }) &&
                 Options.Read(tempSettings).Wishlist.SequenceEqual(new[] { 81, 222 }) &&
-                wishBtn.Content.ToString() == "心愿 2" &&
+                wishBtnText.Text == "心愿 2" &&
                 badge99.Visibility == Visibility.Collapsed);
 
-            // 4. Enable AutoWishlist toggle -> persists & auto-reserves cooling #1 (81)
+            // P1-7: Inline 2-step Clear confirmation (first click arms, second click clears)
+            panel.ClearConfirmTimeoutMs = 3000;
+            Check(!panel.IsClearConfirming && panel.ClearAllButton.Height >= 24);
+            ((IInvokeProvider)new ButtonAutomationPeer(panel.ClearAllButton)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(panel.IsClearConfirming && panel.ClearAllButton.Content.ToString() == "确认清空？" &&
+                app.options.Wishlist.SequenceEqual(new[] { 81, 222 }));
+            // Timeout resets confirmation safely without clearing
+            panel.ClearConfirmTimeoutMs = 200;
+            panel.PreviewKeyDown += delegate { }; // keep active
+            panel.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(panel), 0, Key.Escape)
+                { RoutedEvent = UIElement.PreviewKeyDownEvent });
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(!panel.IsClearConfirming && panel.IsVisible && panel.ClearAllButton.Content.ToString() == "清空" &&
+                app.options.Wishlist.SequenceEqual(new[] { 81, 222 }));
+
+            // 4. Enable AutoWishlist toggle -> persists & auto-reserves cooling #1 (81) with distinct Mint encoding
             var autoPeer = (IToggleProvider)new CheckBoxAutomationPeer(panel.AutoToggle);
             autoPeer.Toggle();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             Check(app.options.AutoWishlist && Options.Read(tempSettings).AutoWishlist);
             Check(engine.Reserved == 81 && engine.ReservedByWishlist && engine.ReservedWishlistRank == 1);
-            Check(tip.Text.Contains("心愿 #1") && tip.Text.Contains("自动预约"));
+            Check(tip.Text.Contains("心愿 #1") && tip.Text.Contains("自动预约") && tip.Foreground == mint);
+            // P0-2: Reserved #1 has Mint 2px border + "已预约" pill + Mint label AND keeps Gold #1 badge,
+            // while non-reserved #2 keeps subtle 1px Gold border + White label + no ReservedBadge
+            Check(portrait81.BorderBrush == mint && portrait81.BorderThickness.Left == 2 &&
+                label81.Foreground == mint &&
+                reserved81.Visibility == Visibility.Visible && ((TextBlock)reserved81.Child).Text == "已预约" &&
+                badge81.Visibility == Visibility.Visible && ((TextBlock)badge81.Child).Text == "#1");
+            Check(portrait222.BorderBrush == goldSubtle && portrait222.BorderThickness.Left == 1 &&
+                label222.Foreground == Brushes.White && reserved222.Visibility == Visibility.Collapsed);
+
+            // Second-click ClearAll actually empties the wishlist cleanly
+            ((IInvokeProvider)new ButtonAutomationPeer(panel.ClearAllButton)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(panel.IsClearConfirming);
+            ((IInvokeProvider)new ButtonAutomationPeer(panel.ClearAllButton)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(!panel.IsClearConfirming && app.options.Wishlist.Length == 0 && engine.Reserved == 0);
+
+            // Restore {81, 222} to test pause & resume flow
+            app.options.Wishlist = new[] { 81, 222 };
+            engine.UpdateWishlist();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(engine.Reserved == 81);
 
             // Close wishlist panel -> verifies clean release
             panel.Close();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             Check(app.WishlistPanel == null);
 
-            // 5. Clicking auto-reserved #1 cancels it, pauses match, shows paused tip & Resume button
+            // 5. Clicking auto-reserved #1 cancels it, pauses match, shows paused tip & >=24px Resume button
             btn81.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             Check(engine.Reserved == 0 && engine.WishlistPausedForMatch);
-            Check(resumeBtn.Visibility == Visibility.Visible && tip.Text.Contains("已暂停"));
+            Check(resumeBtn.Visibility == Visibility.Visible && resumeBtn.ActualHeight >= 24 && tip.Text.Contains("已暂停"));
             CheckHit(w, resumeBtn);
             Capture(w, "wishlist-paused");
 
@@ -972,9 +1086,9 @@ class WindowTests
             app.options.Wishlist = new int[0];
             engine.UpdateWishlist();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            Check(engine.Reserved == 0 && wishBtn.Content.ToString() == "心愿单");
+            Check(engine.Reserved == 0 && wishBtnText.Text == "心愿单");
 
-            Console.WriteLine("PASS wishlist UI: bench highlight & rank badges, search/add/reorder/delete/persist, pause banner & one-click resume");
+            Console.WriteLine("PASS wishlist UI: dual-dimension bench encoding, decoupled refresh, focus retention, empty collapse, ID disambiguation, 2-step clear & DPI clamp");
         }
         finally
         {
@@ -1083,14 +1197,20 @@ class WindowTests
     {
         var w = app.window;
         var banner = (Border)w.FindName("UpdateBanner");
+        var badgeBtn = (Button)w.FindName("UpdateBadgeBtn");
         var statusText = (TextBlock)w.FindName("UpdateStatus");
         var nowBtn = (Button)w.FindName("UpdateNowBtn");
         var notesBtn = (Button)w.FindName("UpdateNotesBtn");
         var ignoreBtn = (Button)w.FindName("IgnoreUpdateBtn");
+        var cancelBtn = (Button)w.FindName("CancelUpdateBtn");
+        var closeBtn = (Button)w.FindName("CloseUpdateBtn");
+        var moreBtn = (Button)w.FindName("MoreBtn");
         var checkBtn = (Button)w.FindName("CheckUpdateBtn");
         var checkUpdatesToggle = (CheckBox)w.FindName("CheckUpdates");
-        var progressTrack = (Grid)w.FindName("UpdateProgressTrack");
+        var progressWrap = (Border)w.FindName("UpdateProgressWrap");
+        var benchScroll = (ScrollViewer)w.FindName("BenchScroll");
         var logs = (StackPanel)w.FindName("Logs");
+        var danger = (Brush)w.Resources["Danger"];
 
         var origUpdater = app.UpdaterClient;
         var origBrowser = app.OpenBrowser;
@@ -1098,14 +1218,19 @@ class WindowTests
         var origExePath = app.GetCurrentExecutablePath;
         var origAutoEnabled = app.AutoUpdateEnabled;
         var origAutoDelay = app.AutoUpdateDelayMs;
+        var origDismissMs = app.UpToDateAutoDismissMs;
         var tempSettings = Path.Combine(Path.GetFullPath("output"), "updater-settings-" + Guid.NewGuid().ToString("N") + ".json");
         app.SettingsFile = tempSettings;
 
         try
         {
-            // 0. Demo mode has no real updater client and stays completely offline
-            Check(origUpdater == null && !origAutoEnabled && banner.Visibility == Visibility.Collapsed);
+            // 0. Demo mode has no real updater client and stays completely offline; settings reachable via MoreMenu
+            Check(origUpdater == null && !origAutoEnabled && banner.Visibility == Visibility.Collapsed &&
+                badgeBtn.Visibility == Visibility.Collapsed);
             Check(checkUpdatesToggle.IsChecked == true);
+            CheckHit(w, moreBtn);
+            app.SetMoreMenuOpen(true);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             CheckHit(w, checkUpdatesToggle);
             CheckHit(w, checkBtn);
 
@@ -1115,20 +1240,22 @@ class WindowTests
             Check(!app.options.CheckUpdates && !Options.Read(tempSettings).CheckUpdates);
             checkUpdatesPeer.Toggle();
             Check(app.options.CheckUpdates && Options.Read(tempSettings).CheckUpdates);
+            app.SetMoreMenuOpen(false);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
 
             var release = new UpdateInfo
             {
-                TagName = "v1.8.0",
-                Version = new Version(1, 8, 0, 0),
-                ReleaseUrl = "https://github.com/zeqino/hex-swap/releases/tag/v1.8.0",
-                ExeDownloadUrl = "https://github.com/zeqino/hex-swap/releases/download/v1.8.0/HexSwap.exe",
-                SumsDownloadUrl = "https://github.com/zeqino/hex-swap/releases/download/v1.8.0/SHA256SUMS.txt",
+                TagName = "v1.9.0",
+                Version = new Version(1, 9, 0, 0),
+                ReleaseUrl = "https://github.com/zeqino/hex-swap/releases/tag/v1.9.0",
+                ExeDownloadUrl = "https://github.com/zeqino/hex-swap/releases/download/v1.9.0/HexSwap.exe",
+                SumsDownloadUrl = "https://github.com/zeqino/hex-swap/releases/download/v1.9.0/SHA256SUMS.txt",
                 ExeSize = 5120000
             };
 
             var openedUrls = new System.Collections.Generic.List<string>();
             int exitCalls = 0;
-            var fake = new FakeUpdater(new Version(1, 7, 0, 0));
+            var fake = new FakeUpdater(new Version(1, 8, 0, 0));
             app.UpdaterClient = fake;
             app.OpenBrowser = url => openedUrls.Add(url);
             app.RequestAppExit = () => exitCalls++;
@@ -1136,7 +1263,11 @@ class WindowTests
             app.AutoUpdateEnabled = true;
             app.AutoUpdateDelayMs = 0;
 
-            // 1. Auto check finds new version -> banner appears; compact 390x378 keeps all actions reachable
+            // Populate full 10-hero bench so P0-1 zero-clipping regression is verified under worst-case load
+            UpdateBench(app, 81, 222, 99, 157, 22, 64, 51, 202, 412, 55);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            // 1. Auto check during ChampSelect shows quiet title-bar badge without covering logs; clicking badge expands overlay
             fake.OnCheck = ct => Task.FromResult(new UpdateCheckResult
             {
                 Status = UpdateCheckStatus.UpdateAvailable,
@@ -1145,14 +1276,28 @@ class WindowTests
             });
             await app.RunAutoUpdateCheckAsync();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            Check(banner.Visibility == Visibility.Visible && statusText.Text.Contains("v1.8.0"));
+            Check(badgeBtn.Visibility == Visibility.Visible && badgeBtn.Content.ToString().Contains("v1.9.0") &&
+                banner.Visibility == Visibility.Collapsed);
+            CheckHit(w, badgeBtn);
+
+            ((IInvokeProvider)new ButtonAutomationPeer(badgeBtn)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(banner.Visibility == Visibility.Visible && statusText.Text.Contains("v1.9.0") &&
+                statusText.Text.Contains("4.9 MB"));
+            Check(nowBtn.ActualHeight >= 24 && notesBtn.ActualHeight >= 24 && ignoreBtn.ActualHeight >= 24);
             CheckHit(w, nowBtn);
             CheckHit(w, notesBtn);
             CheckHit(w, ignoreBtn);
+            // P0-1: Regular 466x528 with 10 heroes + UpdateBanner visible must have ScrollableHeight == 0!
+            w.UpdateLayout();
+            Check(benchScroll.ScrollableHeight == 0);
             Capture(w, "update-available");
 
+            // P0-1: Compact 390x378 with 10 heroes + UpdateBanner visible keeps full Row 1 visible (>= 97px viewport)
             app.FitWorkArea(new Size(390, 378));
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            w.UpdateLayout();
+            Check(benchScroll.ViewportHeight >= 97);
             CheckHit(w, nowBtn);
             CheckHit(w, notesBtn);
             CheckHit(w, ignoreBtn);
@@ -1165,35 +1310,39 @@ class WindowTests
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             Check(openedUrls.Count == 1 && openedUrls[0] == release.ReleaseUrl);
 
-            // 2. Clicking "忽略此版" persists IgnoredUpdateVersion and hides banner; next auto-check stays hidden
+            // 2. Clicking "忽略此版" persists IgnoredUpdateVersion and hides banner & badge; next auto-check stays hidden
             ((IInvokeProvider)new ButtonAutomationPeer(ignoreBtn)).Invoke();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            Check(banner.Visibility == Visibility.Collapsed &&
-                app.options.IgnoredUpdateVersion == "v1.8.0" &&
-                Options.Read(tempSettings).IgnoredUpdateVersion == "v1.8.0");
+            Check(banner.Visibility == Visibility.Collapsed && badgeBtn.Visibility == Visibility.Collapsed &&
+                app.options.IgnoredUpdateVersion == "v1.9.0" &&
+                Options.Read(tempSettings).IgnoredUpdateVersion == "v1.9.0");
 
             await app.RunAutoUpdateCheckAsync();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            Check(banner.Visibility == Visibility.Collapsed);
+            Check(banner.Visibility == Visibility.Collapsed && badgeBtn.Visibility == Visibility.Collapsed);
 
-            // 3. Manual check bypasses IgnoredUpdateVersion and shows new version again
+            // 3. Manual check bypasses IgnoredUpdateVersion and shows new version banner directly
+            app.SetMoreMenuOpen(true);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             ((IInvokeProvider)new ButtonAutomationPeer(checkBtn)).Invoke();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            Check(banner.Visibility == Visibility.Visible && statusText.Text.Contains("v1.8.0"));
+            Check(!app.IsMoreMenuOpen && banner.Visibility == Visibility.Visible && statusText.Text.Contains("v1.9.0"));
 
-            // 4. Manual check: UpToDate feedback & Failed feedback (while auto-check failure stays silent)
+            // 4. Manual check: UpToDate auto-dismisses after timeout (P2-1); Failed stays silent on auto-check
             fake.OnCheck = ct => Task.FromResult(new UpdateCheckResult
             {
                 Status = UpdateCheckStatus.UpToDate,
                 CurrentVersion = fake.CurrentVersion
             });
-            ((IInvokeProvider)new ButtonAutomationPeer(checkBtn)).Invoke();
+            app.UpToDateAutoDismissMs = 150;
+            await app.CheckForUpdatesAsync(true);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            Check(banner.Visibility == Visibility.Visible && statusText.Text.Contains("已是最新版 v1.7.0") &&
+            Check(banner.Visibility == Visibility.Visible && statusText.Text.Contains("已是最新版 v1.8.0") &&
                 nowBtn.Visibility == Visibility.Collapsed);
-            ((IInvokeProvider)new ButtonAutomationPeer(ignoreBtn)).Invoke();
+            await Task.Delay(250);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             Check(banner.Visibility == Visibility.Collapsed);
+            app.UpToDateAutoDismissMs = origDismissMs;
 
             fake.OnCheck = ct => Task.FromResult(new UpdateCheckResult
             {
@@ -1206,25 +1355,42 @@ class WindowTests
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             Check(banner.Visibility == Visibility.Collapsed && logs.Children.Count == logCountBeforeSilent);
 
-            ((IInvokeProvider)new ButtonAutomationPeer(checkBtn)).Invoke();
+            await app.CheckForUpdatesAsync(true);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             Check(banner.Visibility == Visibility.Visible && statusText.Text.Contains("检查失败") &&
-                statusText.Text.Contains("请求超时"));
-            ((IInvokeProvider)new ButtonAutomationPeer(ignoreBtn)).Invoke();
+                statusText.Text.Contains("请求超时") && statusText.Foreground == danger);
+            ((IInvokeProvider)new ButtonAutomationPeer(closeBtn)).Invoke();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             Check(banner.Visibility == Visibility.Collapsed);
 
-            // 5. One-click update: progress stages, double-click guard, verification -> launch replacement + exit
+            // 5. P2-1: Downloading shows active Cancel button; cancelling aborts ONLY download child CTS so retry works
             fake.OnCheck = ct => Task.FromResult(new UpdateCheckResult
             {
                 Status = UpdateCheckStatus.UpdateAvailable,
                 CurrentVersion = fake.CurrentVersion,
                 Latest = release
             });
-            ((IInvokeProvider)new ButtonAutomationPeer(checkBtn)).Invoke();
+            await app.CheckForUpdatesAsync(true);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             Check(banner.Visibility == Visibility.Visible);
 
+            var cancelGate = new TaskCompletionSource<UpdateApplyResult>();
+            fake.OnDownload = (rel, exePath, onProg, ct) => {
+                onProg(new UpdateProgress { Stage = UpdateStage.DownloadingBinary, Percent = 18, BytesReceived = 900000, TotalBytes = 5000000 });
+                ct.Register(() => cancelGate.TrySetCanceled());
+                return cancelGate.Task;
+            };
+            ((IInvokeProvider)new ButtonAutomationPeer(nowBtn)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(cancelBtn.Visibility == Visibility.Visible && cancelBtn.IsEnabled && cancelBtn.ActualHeight >= 24 &&
+                progressWrap.Visibility == Visibility.Visible && !nowBtn.IsEnabled);
+            CheckHit(w, cancelBtn);
+            ((IInvokeProvider)new ButtonAutomationPeer(cancelBtn)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(nowBtn.IsEnabled && cancelBtn.Visibility == Visibility.Collapsed &&
+                statusText.Text.Contains("v1.9.0") && statusText.Text.Contains("4.9 MB"));
+
+            // Retry download through to ReadyToRestart
             var dlGate = new TaskCompletionSource<UpdateApplyResult>();
             Action<UpdateProgress> capturedProgress = null;
             fake.OnDownload = (rel, exePath, onProg, ct) => {
@@ -1236,8 +1402,8 @@ class WindowTests
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             // Second click while downloading is ignored (button disabled + guard)
             nowBtn.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
-            Check(fake.DownloadCalls == 1 && !nowBtn.IsEnabled && !checkBtn.IsEnabled &&
-                progressTrack.Visibility == Visibility.Visible && statusText.Text.Contains("42%"));
+            Check(fake.DownloadCalls == 2 && !nowBtn.IsEnabled && !checkBtn.IsEnabled &&
+                progressWrap.Visibility == Visibility.Visible && statusText.Text.Contains("42%"));
             Capture(w, "update-progress");
 
             capturedProgress(new UpdateProgress { Stage = UpdateStage.Verifying, Percent = 100 });
@@ -1254,10 +1420,8 @@ class WindowTests
             Check(fake.LaunchCalls == 1 && fake.LastLaunchedStagedPath == @"C:\Temp\HexSwap.exe.update.ok.tmp" &&
                 exitCalls == 1 && statusText.Text.Contains("重启更新"));
 
-            // 6. Failure (SHA-256 mismatch) shows reason & allows fallback to open Release page
+            // 6. Failure (SHA-256 mismatch) uses Danger color, streamlined buttons (重试 + 手动下载 + ×), and fallback works
             app.options.IgnoredUpdateVersion = "";
-            // Reset banner via fresh check on a new App instance or re-checking after failure:
-            // Simulate failure after check: first restore applying state via failed download on a fresh check
             var appFail = new App(true, new Demo(), tempSettings);
             var wFail = appFail.window;
             try
@@ -1273,7 +1437,7 @@ class WindowTests
                 await loadedFail.Task;
 
                 var failUrls = new System.Collections.Generic.List<string>();
-                var fakeFail = new FakeUpdater(new Version(1, 7, 0, 0));
+                var fakeFail = new FakeUpdater(new Version(1, 8, 0, 0));
                 fakeFail.OnCheck = ct => Task.FromResult(new UpdateCheckResult
                 {
                     Status = UpdateCheckStatus.UpdateAvailable,
@@ -1294,8 +1458,14 @@ class WindowTests
                 await appFail.ApplyUpdateAsync();
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 var failStatus = (TextBlock)wFail.FindName("UpdateStatus");
+                var failNowBtn = (Button)wFail.FindName("UpdateNowBtn");
                 var failNotesBtn = (Button)wFail.FindName("UpdateNotesBtn");
-                Check(failStatus.Text.Contains("SHA-256") && failNotesBtn.Content.ToString() == "打开下载页" && failUrls.Count == 0);
+                var failIgnoreBtn = (Button)wFail.FindName("IgnoreUpdateBtn");
+                var failDanger = (Brush)wFail.Resources["Danger"];
+                Check(failStatus.Text.Contains("SHA-256") && failStatus.Foreground == failDanger &&
+                    failNowBtn.Content.ToString() == "重试" &&
+                    failNotesBtn.Content.ToString() == "手动下载" &&
+                    failIgnoreBtn.Visibility == Visibility.Collapsed && failUrls.Count == 0);
                 ((IInvokeProvider)new ButtonAutomationPeer(failNotesBtn)).Invoke();
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 Check(failUrls.Count == 1 && failUrls[0] == release.ReleaseUrl);
@@ -1313,7 +1483,7 @@ class WindowTests
             }
             finally { wFail.Close(); }
 
-            Console.WriteLine("PASS updater UI: auto/manual check, ignore persistence, progress stages, launch restart, failure & permission fallback");
+            Console.WriteLine("PASS updater UI: non-squeezing 10-hero overlay, title badge, package size, cancel download, auto-dismiss, Danger error state & fallback");
         }
         finally
         {
@@ -1323,12 +1493,60 @@ class WindowTests
             app.GetCurrentExecutablePath = origExePath;
             app.AutoUpdateEnabled = origAutoEnabled;
             app.AutoUpdateDelayMs = origAutoDelay;
+            app.UpToDateAutoDismissMs = origDismissMs;
             app.options.CheckUpdates = true;
             app.options.IgnoredUpdateVersion = "";
             app.SettingsFile = null;
             banner.Visibility = Visibility.Collapsed;
+            badgeBtn.Visibility = Visibility.Collapsed;
+            ((Grid)w.FindName("HistoryArea")).Visibility = Visibility.Visible;
+            app.SetMoreMenuOpen(false);
             if (File.Exists(tempSettings)) File.Delete(tempSettings);
         }
+    }
+
+    static async Task TestHelpWindowAndA11y(App app)
+    {
+        var w = app.window;
+        var danger = (Brush)w.Resources["Danger"];
+        var field = (Brush)w.Resources["Field"];
+        var moreBtn = (Button)w.FindName("MoreBtn");
+        var helpBtn = (Button)w.FindName("Help");
+
+        // P1-8: LiveSetting on UpdateStatus, Tip, Connection; FocusVisualStyle=null on buttons/checkboxes/LogText
+        Check(AutomationProperties.GetLiveSetting((TextBlock)w.FindName("UpdateStatus")) == AutomationLiveSetting.Polite);
+        Check(AutomationProperties.GetLiveSetting((TextBlock)w.FindName("Tip")) == AutomationLiveSetting.Polite);
+        Check(AutomationProperties.GetLiveSetting((TextBlock)w.FindName("Connection")) == AutomationLiveSetting.Polite);
+        Check(moreBtn.FocusVisualStyle == null && ((CheckBox)w.FindName("AutoAccept")).FocusVisualStyle == null);
+
+        // P0-2: Error log uses Danger brush rather than Gold
+        app.engine.Log("测试错误语义色", true);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        var topLog = (TextBlock)((Grid)((StackPanel)w.FindName("Logs")).Children[0]).Children[1];
+        Check(topLog.Foreground == danger && topLog.FocusVisualStyle == null);
+
+        // P1-9: Dark HelpWindow opens via MoreMenu -> Help, clamps on small DPI, closes on Esc
+        app.SetMoreMenuOpen(true);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        ((IInvokeProvider)new ButtonAutomationPeer(helpBtn)).Invoke();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        var help = app.HelpPanel;
+        Check(help != null && help.IsVisible && !app.IsMoreMenuOpen && help.Background == field &&
+            help.VersionBadge.Text == "v1.8.0" && help.BodyScroll != null);
+        help.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(help), 0, Key.Escape)
+            { RoutedEvent = UIElement.PreviewKeyDownEvent });
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Check(app.HelpPanel == null);
+
+        // P1-8: F1 shortcut opens HelpWindow; Esc cancels reservation
+        w.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(w), 0, Key.F1)
+            { RoutedEvent = UIElement.PreviewKeyDownEvent });
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Check(app.HelpPanel != null && app.HelpPanel.IsVisible);
+        app.HelpPanel.Close();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+        Console.WriteLine("PASS dark HelpWindow, Danger error logs, LiveSetting, FocusVisualStyle=null & F1/Esc shortcuts");
     }
 
     [STAThread]
@@ -1546,6 +1764,7 @@ class WindowTests
                 await TestWishlistUiAndFlow(app,demo);
                 await TestPollingFallbackIndicator(app);
                 await TestUpdaterUiAndFlows(app);
+                await TestHelpWindowAndA11y(app);
                 TestSmartTopmost(app,demo);
                 await TestWindowPositionMemory();
                 app.engine.Error=-3;

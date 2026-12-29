@@ -1731,6 +1731,28 @@ class Tests : Demo
             placed.Right <= 1280 && placed.Bottom <= 640,
             "small 200% DPI screen scales and clamps window fully inside work area");
 
+        // Child window clamping: docked owner at screen edge + 1080p@200% adaptive height
+        double childW, childH, childScale;
+        var ownerEdge = new PixelRect(1454, 512, 1920, 1040);
+        Assert(WindowPlacement.ResolveChild(428, 528, 360, 340, ownerEdge, primaryOnly,
+            out target, out childW, out childH, out childScale, out placed) &&
+            childScale == 1.0 && childW == 428 && childH == 528 &&
+            placed.Left >= 0 && placed.Top >= 0 && placed.Right <= 1920 && placed.Bottom <= 1040,
+            "child window near right/bottom screen edge clamps cleanly inside work area");
+
+        var laptop200 = new[] { new MonitorBounds(new PixelRect(0, 0, 1920, 1000), 192, 192) };
+        Assert(WindowPlacement.ResolveChild(428, 528, 360, 340, new PixelRect(1200, 400, 1900, 960), laptop200,
+            out target, out childW, out childH, out childScale, out placed) &&
+            childScale == 1.0 && childH <= 484 && placed.Top >= 0 && placed.Bottom <= 1000 &&
+            placed.Left >= 0 && placed.Right <= 1920,
+            "1080p@200% adapts child window height so title bar and bottom never clip off-screen");
+
+        Assert(WindowPlacement.ResolveChild(428, 528, 360, 340, new PixelRect(200, 100, 800, 500), small200,
+            out target, out childW, out childH, out childScale, out placed) &&
+            childScale < 1.0 && placed.Left >= 0 && placed.Top >= 0 &&
+            placed.Right <= 1280 && placed.Bottom <= 640,
+            "ultra-small 200% screen scales child window proportionally inside work area");
+
         Assert(WindowPlacement.IsMinimizedCoordinate(-32000, -32000) &&
             !WindowPlacement.IsMinimizedCoordinate(-1920, 100),
             "minimized sentinel (-32000, -32000) is rejected while left-monitor negative coords stay valid");
