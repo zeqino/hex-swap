@@ -984,6 +984,54 @@ class WindowTests
         }
     }
 
+    static async Task TestPollingFallbackIndicator(App app)
+    {
+        var w = app.window;
+        var engine = app.engine;
+        var conn = (TextBlock)w.FindName("Connection");
+        var light = (System.Windows.Shapes.Ellipse)w.FindName("Light");
+        var pin = (ToggleButton)w.FindName("Pin");
+        var mint = (Brush)w.Resources["Mint"];
+        var gold = (Brush)w.Resources["Gold"];
+
+        engine.Error = 0;
+        engine.SetPollingFallback(false);
+        engine.Changed();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Check(conn.Text == "演示模式" && conn.Foreground == mint && light.Fill == mint && conn.ToolTip == null);
+
+        // Entering polling fallback shows restrained Gold status in title bar and fits 390px compact width
+        engine.SetPollingFallback(true);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Check(conn.Text == "轮询降级中" && conn.Foreground == gold && light.Fill == gold);
+        Check(conn.ToolTip != null && conn.ToolTip.ToString().Contains("定时轮询"));
+        Capture(w, "polling-fallback");
+
+        app.FitWorkArea(new Size(390, 378));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        w.UpdateLayout();
+        var connRight = conn.TranslatePoint(new Point(conn.ActualWidth, 0), w).X;
+        var pinLeft = pin.TranslatePoint(new Point(0, 0), w).X;
+        Check(connRight < pinLeft - 4);
+        app.FitWorkArea(new Size(1024, 768));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+        // Disconnection takes precedence over polling fallback display
+        engine.Error = -1;
+        engine.Changed();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Check(conn.Text != "轮询降级中" && conn.ToolTip == null);
+
+        // Reconnecting via WS restores normal Mint status automatically
+        engine.Error = 0;
+        engine.SetPollingFallback(false);
+        engine.Changed();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Check(conn.Text == "演示模式" && conn.Foreground == mint && light.Fill == mint && conn.ToolTip == null);
+
+        Console.WriteLine("PASS polling fallback UI indicator: show in Gold, compact width fit, disconnect precedence, auto-restore");
+    }
+
     [STAThread]
     static int Main()
     {
@@ -1197,6 +1245,7 @@ class WindowTests
                 TestDelayInputSanitization(app);
                 await TestMatchStatus(app,demo);
                 await TestWishlistUiAndFlow(app,demo);
+                await TestPollingFallbackIndicator(app);
                 TestSmartTopmost(app,demo);
                 await TestWindowPositionMemory();
                 app.engine.Error=-3;

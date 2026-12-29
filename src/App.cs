@@ -54,7 +54,8 @@ namespace HexSwap
         string launchProblem, launchRecovery;
         long swapWaitTenths;
         double layoutHeight = 528;
-        string lastStatus = "";
+        int lastConnLogState = -1;
+        bool lastPollingFallback;
         int previousHero = -1;
         double pendingHistoryShift;
         Brush Mint { get { return (Brush)window.Resources["Mint"]; } }
@@ -938,14 +939,39 @@ namespace HexSwap
 
         void Render()
         {
-            var color = engine.Error==0 ? Mint : Gold;
-            var status = demo ? "演示模式" : engine.Error==0 ? "已连接" : engine.Error==-5 ? "连接中" : "未连接";
-            Label("Connection").Text=status;
-            Label("Connection").Foreground=color;
-            Find<Ellipse>("Light").Fill=color;
-            if (status!=lastStatus && !demo && engine.Error!=-5)
-                Log(engine.Error==0 ? "已连接英雄联盟客户端" : "客户端未连接，正在自动重试",engine.Error!=0);
-            lastStatus=status;
+            bool pollingFallback = engine.Error == 0 && engine.PollingFallback;
+            var color = engine.Error == 0 && !pollingFallback ? Mint : Gold;
+            var status = pollingFallback ? "轮询降级中"
+                : demo ? "演示模式"
+                : engine.Error == 0 ? "已连接"
+                : engine.Error == -5 ? "连接中"
+                : "未连接";
+            var conn = Label("Connection");
+            conn.Text = status;
+            conn.Foreground = color;
+            conn.ToolTip = pollingFallback
+                ? "事件推送暂时中断，当前降级为定时轮询（选人阶段每 2 秒自动重连）"
+                : null;
+            Find<Ellipse>("Light").Fill = color;
+            if (!demo && engine.Error != -5)
+            {
+                int connState = engine.Error == 0 ? 1 : 0;
+                if (connState != lastConnLogState)
+                {
+                    Log(connState == 1 ? "已连接英雄联盟客户端" : "客户端未连接，正在自动重试", connState != 1);
+                    lastConnLogState = connState;
+                }
+                if (pollingFallback != lastPollingFallback)
+                {
+                    if (pollingFallback) Log("事件推送已中断，降级为轮询并自动重连", true);
+                    else if (connState == 1) Log("已恢复客户端实时事件推送", false);
+                    lastPollingFallback = pollingFallback;
+                }
+            }
+            else if (pollingFallback != lastPollingFallback)
+            {
+                lastPollingFallback = pollingFallback;
+            }
             UpdatePin();
             UpdateWishlistUi();
             Describe();
