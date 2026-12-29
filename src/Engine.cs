@@ -24,6 +24,8 @@ namespace HexSwap
         public int DelayMaxMs { get; set; }
         public double? WindowX { get; set; }
         public double? WindowY { get; set; }
+        public int[] Wishlist { get; set; }
+        public bool AutoWishlist { get; set; }
         public Options()
         {
             AutoAccept = true;
@@ -31,8 +33,26 @@ namespace HexSwap
             DelaySwap = true;
             DelayMinMs = DefaultDelayMinMs;
             DelayMaxMs = DefaultDelayMaxMs;
+            Wishlist = new int[0];
+            AutoWishlist = false;
         }
         public bool CanAutoAccept(int queue) { return AutoAccept && Flow.IsSupportedQueue(queue); }
+
+        public int WishlistRank(int championId)
+        {
+            if (championId <= 0 || Wishlist == null || Wishlist.Length == 0) return 0;
+            for (int i = 0; i < Wishlist.Length; i++)
+                if (Wishlist[i] == championId) return i + 1;
+            return 0;
+        }
+
+        public bool IsHigherWishlistPriority(int candidateId, int currentId)
+        {
+            int candidateRank = WishlistRank(candidateId);
+            if (candidateRank <= 0) return false;
+            int currentRank = WishlistRank(currentId);
+            return currentRank <= 0 || candidateRank < currentRank;
+        }
 
         static bool IsValidCoordinate(double? value)
         {
@@ -65,6 +85,21 @@ namespace HexSwap
             {
                 WindowX = Math.Round(WindowX.Value);
                 WindowY = Math.Round(WindowY.Value);
+            }
+            if (Wishlist == null || Wishlist.Length == 0)
+            {
+                Wishlist = new int[0];
+            }
+            else
+            {
+                var seen = new HashSet<int>();
+                var cleaned = new List<int>(Wishlist.Length);
+                for (int i = 0; i < Wishlist.Length; i++)
+                {
+                    int id = Wishlist[i];
+                    if (id > 0 && seen.Add(id)) cleaned.Add(id);
+                }
+                Wishlist = cleaned.ToArray();
             }
         }
 
@@ -233,6 +268,9 @@ namespace HexSwap
         const int AcceptDelayMaxMs = 2800;
         const int AcceptRetryBackoffMs = 1200;
         const int ReturnDelayMs = 3000;
+        const int WishlistFailureCooldownMs = 5000;
+        const int WishlistMaxEntryFailures = 2;
+        const int WishlistMaxHeroMatchFailures = 3;
 
         readonly Func<IClient> discover;
         readonly Options settings;
@@ -242,6 +280,11 @@ namespace HexSwap
         readonly CancellationToken stopToken;
         readonly object stopGate = new object();
         readonly Dictionary<int, long> benchReadyAt = new Dictionary<int, long>();
+        readonly Dictionary<int, int> benchEntryId = new Dictionary<int, int>();
+        readonly HashSet<int> blockedBenchEntries = new HashSet<int>();
+        readonly Dictionary<int, int> benchEntryFailures = new Dictionary<int, int>();
+        readonly Dictionary<int, long> benchEntryRetryAfterMs = new Dictionary<int, long>();
+        readonly Dictionary<int, int> heroMatchFailures = new Dictionary<int, int>();
 
         internal Func<long> NowMs;
         internal Func<int, CancellationToken, Task> DelayAsync;
@@ -257,7 +300,8 @@ namespace HexSwap
         }
         public IHeroAssets Assets { get { return client as IHeroAssets; } }
         bool stopped, runActive, stopCtsDisposed, accepted, sendingAccept, initialPicksComplete, hasSwapped;
-        int revision, selectRevision, swapSelectSeq, attempts, reservationSeq;
+        bool wishlistPausedForMatch, evaluatingWishlist, wishlistEvalQueued;
+        int revision, selectRevision, swapSelectSeq, attempts, reservationSeq, nextBenchEntryId;
         long retryAfterMs, lastSwapAtMs, nextWsAttemptMs = long.MinValue;
         CancellationTokenSource reservationCts, acceptCts, returnCts;
         long gameId;
@@ -280,6 +324,9 @@ namespace HexSwap
         public int Error = -5;
         public int Current, Pending, Queue, Reserved;
         public int? ReservedDelayMs { get; private set; }
+        public bool ReservedByWishlist { get; private set; }
+        public int ReservedWishlistRank { get; private set; }
+        public bool WishlistPausedForMatch { get { return wishlistPausedForMatch; } }
         public long SwapWaitMs
         {
             get { return hasSwapped ? Math.Max(0, lastSwapAtMs + SwapThrottleMs - NowMs()) : 0; }
@@ -317,7 +364,59 @@ namespace HexSwap
 
         public void CancelReservation()
         {
-            if (Reserved != 0) ClearReservation("已取消预约" + Name(Reserved), false, true);
+            if (Reserved == 0) return;
+            if (ReservedByWishlist)
+            {
+                int rank = ReservedWishlistRank;
+                int id = Reserved;
+                wishlistPausedForMatch = true;
+                ClearReservation("已取消心愿 #" + rank + " 预约 · 本局自动预约已暂停 · " + Name(id), false, true);
+            }
+            else
+            {
+                ClearReservation("已取消预约" + Name(Reserved), false, true);
+            }
+        }
+
+        public void ResumeWishlistForMatch()
+        {
+            if (stopped) return;
+            bool wasPaused = wishlistPausedForMatch;
+            wishlistPausedForMatch = false;
+            blockedBenchEntries.Clear();
+            benchEntryFailures.Clear();
+            benchEntryRetryAfterMs.Clear();
+            heroMatchFailures.Clear();
+            if (wasPaused) Log("已恢复本局心愿单自动预约", false);
+            EvaluateWishlist();
+            Changed();
+        }
+
+        public void UpdateWishlist()
+        {
+            if (stopped) return;
+            settings.Normalize();
+            EvaluateWishlist();
+            Changed();
+        }
+
+        void ResetWishlistMatchState()
+        {
+            wishlistPausedForMatch = false;
+            benchEntryId.Clear();
+            blockedBenchEntries.Clear();
+            benchEntryFailures.Clear();
+            benchEntryRetryAfterMs.Clear();
+            heroMatchFailures.Clear();
+        }
+
+        void PauseWishlistOnManualAction()
+        {
+            if (settings.AutoWishlist && !wishlistPausedForMatch)
+            {
+                wishlistPausedForMatch = true;
+                Log("手动操作 · 本局心愿自动预约已暂停", false);
+            }
         }
 
         void ClearReservation(string message, bool error, bool notify)
@@ -325,6 +424,8 @@ namespace HexSwap
             if (Reserved == 0 && reservationCts == null) return;
             Reserved = 0;
             ReservedDelayMs = null;
+            ReservedByWishlist = false;
+            ReservedWishlistRank = 0;
             reservationSeq++;
             var cts = reservationCts;
             reservationCts = null;
@@ -417,6 +518,9 @@ namespace HexSwap
                 ReturnState = ReturnStatus.Idle;
             }
             if (Phase == "ReadyCheck" && queue != Queue) ResetReadyCheck();
+            bool leavingChampSelect = phase != "ChampSelect" || !Flow.IsSupportedQueue(queue);
+            bool newChampSelectGame = phase == "ChampSelect" && id != 0 && gameId != 0 && id != gameId;
+            if (leavingChampSelect || newChampSelectGame) ResetWishlistMatchState();
             Queue = queue;
             Phase = phase;
             gameId = id;
@@ -560,9 +664,13 @@ namespace HexSwap
                 Bench = new int[0];
                 initialPicksComplete = false;
                 if (Reserved != 0)
-                    ClearReservation("预约中止 · " + (Error == 0 ? "选人状态已变化" : "连接中断") +
+                {
+                    string prefix = ReservedByWishlist ? "心愿 #" + ReservedWishlistRank + " " : "";
+                    ClearReservation(prefix + "预约中止 · " + (Error == 0 ? "选人状态已变化" : "连接中断") +
                         " · " + ReservationStage(NowMs()) + " · " + Name(Reserved), true, false);
+                }
                 benchReadyAt.Clear();
+                ResetWishlistMatchState();
                 return;
             }
             Champion me = null;
@@ -579,8 +687,25 @@ namespace HexSwap
             {
                 bool obtained = nextCurrent == Reserved;
                 string result = obtained ? "已换到" : "未抢到";
-                ClearReservation(result + "（未发送）· " + ReservationStage(now) + " · " + Name(Reserved), !obtained, false);
+                string prefix = ReservedByWishlist ? "心愿 #" + ReservedWishlistRank + " " : "";
+                ClearReservation(prefix + result + "（未发送）· " + ReservationStage(now) + " · " + Name(Reserved), !obtained, false);
             }
+
+            var present = new HashSet<int>(nextBench);
+            foreach (int stale in benchEntryId.Keys.Where(id => !present.Contains(id)).ToArray())
+            {
+                int staleEntry = benchEntryId[stale];
+                benchEntryId.Remove(stale);
+                blockedBenchEntries.Remove(staleEntry);
+                benchEntryFailures.Remove(staleEntry);
+                benchEntryRetryAfterMs.Remove(staleEntry);
+            }
+            foreach (int id in nextBench)
+            {
+                if (!benchEntryId.ContainsKey(id))
+                    benchEntryId[id] = ++nextBenchEntryId;
+            }
+
             if (!initialPicksComplete)
             {
                 // Start once on the first confirmed finalization snapshot, including a late connection.
@@ -592,7 +717,6 @@ namespace HexSwap
             }
             else
             {
-                var present = new HashSet<int>(nextBench);
                 foreach (int stale in benchReadyAt.Keys.Where(id => !present.Contains(id)).ToArray())
                     benchReadyAt.Remove(stale);
                 foreach (int id in nextBench)
@@ -753,6 +877,7 @@ namespace HexSwap
 
                 if (Phase != "ReadyCheck") ResetReadyCheck();
                 Changed();
+                if (Phase == "ChampSelect" && Supported) EvaluateWishlist();
                 if (Phase == "ReadyCheck")
                 {
                     var _ = AcceptFromEvent(Queue, null);
@@ -787,6 +912,7 @@ namespace HexSwap
                     pendingSelect = null;
                     SetRoster(ev.Select);
                     Changed();
+                    EvaluateWishlist();
                 }
                 else if (Phase != "ChampSelect")
                 {
@@ -885,6 +1011,7 @@ namespace HexSwap
                 pendingSelect = null;
                 SetRoster(select);
                 Changed();
+                if (phase == "ChampSelect" && Supported) EvaluateWishlist();
                 if (phase == "ReadyCheck")
                 {
                     if (awaitActions) await MaybeAccept(queue, null);
@@ -915,6 +1042,235 @@ namespace HexSwap
             }
         }
 
+        bool IsWishlistEntrySuppressed(int championId)
+        {
+            int heroFails;
+            if (heroMatchFailures.TryGetValue(championId, out heroFails) &&
+                heroFails >= WishlistMaxHeroMatchFailures)
+                return true;
+            int entryId;
+            if (!benchEntryId.TryGetValue(championId, out entryId)) return false;
+            if (blockedBenchEntries.Contains(entryId)) return true;
+            long retryAfter;
+            if (benchEntryRetryAfterMs.TryGetValue(entryId, out retryAfter) && NowMs() < retryAfter)
+                return true;
+            return false;
+        }
+
+        void RecordWishlistFailure(int championId, int entryId, int rank, bool immediateSkip)
+        {
+            int totalHeroFails;
+            heroMatchFailures.TryGetValue(championId, out totalHeroFails);
+            totalHeroFails++;
+            heroMatchFailures[championId] = totalHeroFails;
+
+            if (entryId <= 0) return;
+
+            int entryFails;
+            benchEntryFailures.TryGetValue(entryId, out entryFails);
+            entryFails++;
+            benchEntryFailures[entryId] = entryFails;
+
+            if (immediateSkip || entryFails >= WishlistMaxEntryFailures || totalHeroFails >= WishlistMaxHeroMatchFailures)
+            {
+                blockedBenchEntries.Add(entryId);
+                benchEntryRetryAfterMs.Remove(entryId);
+                if (!stopped && entryFails >= WishlistMaxEntryFailures && !immediateSkip)
+                    Log("心愿 #" + rank + " 连续失败，已跳过当前候补条目 · " + Name(championId), true);
+            }
+            else
+            {
+                benchEntryRetryAfterMs[entryId] = NowMs() + WishlistFailureCooldownMs;
+            }
+        }
+
+        int SelectWishlistTarget(out int bestRank)
+        {
+            bestRank = 0;
+            int bestId = 0;
+            if (Bench == null || Bench.Length == 0 || Current <= 0) return 0;
+            settings.Normalize();
+            for (int i = 0; i < Bench.Length; i++)
+            {
+                int id = Bench[i];
+                if (id <= 0 || id == Current) continue;
+                if (!settings.IsHigherWishlistPriority(id, Current)) continue;
+                if (IsWishlistEntrySuppressed(id)) continue;
+                int rank = settings.WishlistRank(id);
+                if (rank > 0 && (bestRank == 0 || rank < bestRank))
+                {
+                    bestRank = rank;
+                    bestId = id;
+                }
+            }
+            return bestId;
+        }
+
+        internal void EvaluateWishlist()
+        {
+            if (stopped) return;
+            if (evaluatingWishlist)
+            {
+                wishlistEvalQueued = true;
+                return;
+            }
+            evaluatingWishlist = true;
+            try
+            {
+                do
+                {
+                    wishlistEvalQueued = false;
+                    EvaluateWishlistCore();
+                }
+                while (wishlistEvalQueued && !stopped);
+            }
+            finally { evaluatingWishlist = false; }
+        }
+
+        void EvaluateWishlistCore()
+        {
+            if (stopped) return;
+            if (!settings.AutoWishlist)
+            {
+                if (Reserved != 0 && ReservedByWishlist)
+                    ClearReservation("已关闭心愿自动预约 · 取消" + Name(Reserved), false, true);
+                return;
+            }
+            if (client == null || Error != 0 || Pending != 0 || !Supported ||
+                Phase != "ChampSelect" || Current <= 0 || wishlistPausedForMatch)
+                return;
+
+            // Never override or cancel a manual reservation.
+            if (Reserved != 0 && !ReservedByWishlist)
+                return;
+
+            int targetRank;
+            int targetId = SelectWishlistTarget(out targetRank);
+            if (targetId == 0)
+            {
+                if (Reserved != 0 && ReservedByWishlist)
+                    ClearReservation("已取消心愿自动预约 · " + Name(Reserved), false, true);
+                return;
+            }
+
+            if (Reserved == targetId && ReservedByWishlist)
+            {
+                ReservedWishlistRank = targetRank;
+                return;
+            }
+
+            string switchPrefix = null;
+            if (Reserved != 0 && ReservedByWishlist)
+            {
+                int oldId = Reserved;
+                int oldRank = ReservedWishlistRank;
+                ClearReservation(null, false, false);
+                switchPrefix = "发现更高顺位心愿 #" + targetRank + "，改预约（原 #" + oldRank + " " + Name(oldId) + "）· ";
+            }
+
+            var _ = RunWishlistSwap(targetId, targetRank, switchPrefix);
+        }
+
+        int SampleExtraDelayMs()
+        {
+            settings.Normalize();
+            int minMs = settings.DelayMinMs;
+            int maxMs = settings.DelayMaxMs;
+            return minMs == maxMs ? minMs : NextRandom(minMs, maxMs);
+        }
+
+        async Task<bool> RunWishlistSwap(int id, int rank, string switchPrefix)
+        {
+            if (stopped || client == null || Error != 0 || Pending != 0 || !Supported ||
+                Phase != "ChampSelect" || Current <= 0 || !Bench.Contains(id) ||
+                !settings.AutoWishlist || wishlistPausedForMatch)
+                return false;
+
+            long? readyAt = null;
+            bool waitForPicks = WaitingForInitialPicks;
+            long cooldownMs = CooldownRemainingMs(id);
+            long throttleMs = SwapWaitMs;
+            bool hadCooldownOrPicks = waitForPicks || cooldownMs > 0;
+            bool needWait = hadCooldownOrPicks || throttleMs > 0;
+
+            if (needWait)
+            {
+                int extraMs = hadCooldownOrPicks && settings.DelaySwap ? SampleExtraDelayMs() : 0;
+                string plan = "计划延迟 " + extraMs + "ms";
+
+                ClearReservation(null, false, false);
+                int seq = ++reservationSeq;
+                var cts = CancellationTokenSource.CreateLinkedTokenSource(stopToken);
+                reservationCts = cts;
+                Reserved = id;
+                ReservedByWishlist = true;
+                ReservedWishlistRank = rank;
+                ReservedDelayMs = extraMs;
+                var waiting = waitForPicks ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+                waitingReservation = waiting;
+
+                string reasonText = waitForPicks
+                    ? "，等待初选阶段结束"
+                    : hadCooldownOrPicks
+                        ? " · " + plan
+                        : " · 等待换人间隔";
+                Log((switchPrefix ?? "") + "心愿 #" + rank + " 自动预约" + Name(id) + reasonText, false);
+                Changed();
+                try
+                {
+                    if (waiting != null)
+                    {
+                        await waiting.Task;
+                        if (stopped || seq != reservationSeq) return false;
+                        Log("初选阶段已结束 · 心愿 #" + rank + " " + plan, false);
+                    }
+                    long now = NowMs();
+                    long targetAt = now;
+                    if (hadCooldownOrPicks)
+                    {
+                        long deadline;
+                        if (stopped || seq != reservationSeq || !benchReadyAt.TryGetValue(id, out deadline)) return false;
+                        readyAt = deadline;
+                        targetAt = Math.Max(now, deadline) + extraMs;
+                    }
+                    if (hasSwapped)
+                    {
+                        long throttleAt = lastSwapAtMs + SwapThrottleMs;
+                        if (throttleAt > targetAt) targetAt = throttleAt;
+                    }
+                    long waitMs = Math.Max(0, targetAt - now);
+                    await DelayAsync((int)Math.Min(waitMs, Int32.MaxValue), cts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    return false;
+                }
+                finally
+                {
+                    if (reservationSeq == seq)
+                    {
+                        Reserved = 0;
+                        ReservedByWishlist = false;
+                        ReservedWishlistRank = 0;
+                        ReservedDelayMs = null;
+                        if (reservationCts == cts) reservationCts = null;
+                        cts.Dispose();
+                        if (!stopped) Changed();
+                    }
+                }
+                if (stopped || seq != reservationSeq) return false;
+                if (!settings.AutoWishlist || wishlistPausedForMatch) return false;
+                if (!settings.IsHigherWishlistPriority(id, Current)) return false;
+                int latestRank = settings.WishlistRank(id);
+                if (latestRank > 0) rank = latestRank;
+            }
+            else if (!String.IsNullOrEmpty(switchPrefix))
+            {
+                Log(switchPrefix + "心愿 #" + rank + " 立即换为" + Name(id), false);
+            }
+            return await ExecuteSwap(id, readyAt, rank);
+        }
+
         public async Task<bool> Swap(int id)
         {
             if (stopped || client == null || Pending != 0 || !Supported ||
@@ -923,7 +1279,7 @@ namespace HexSwap
 
             if (Reserved == id)
             {
-                ClearReservation("已取消预约" + Name(id), false, true);
+                CancelReservation();
                 return false;
             }
 
@@ -931,10 +1287,8 @@ namespace HexSwap
             bool waitForPicks = settings.DelaySwap && WaitingForInitialPicks;
             if (waitForPicks || (settings.DelaySwap && CooldownRemainingMs(id) > 0))
             {
-                settings.Normalize();
-                int minMs = settings.DelayMinMs;
-                int maxMs = settings.DelayMaxMs;
-                int extraMs = minMs == maxMs ? minMs : NextRandom(minMs, maxMs);
+                PauseWishlistOnManualAction();
+                int extraMs = SampleExtraDelayMs();
                 string plan = "计划延迟 " + extraMs + "ms";
 
                 ClearReservation(null, false, false);
@@ -942,6 +1296,8 @@ namespace HexSwap
                 var cts = CancellationTokenSource.CreateLinkedTokenSource(stopToken);
                 reservationCts = cts;
                 Reserved = id;
+                ReservedByWishlist = false;
+                ReservedWishlistRank = 0;
                 ReservedDelayMs = extraMs;
                 var waiting = waitForPicks ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
                 waitingReservation = waiting;
@@ -978,6 +1334,8 @@ namespace HexSwap
                     if (reservationSeq == seq)
                     {
                         Reserved = 0;
+                        ReservedByWishlist = false;
+                        ReservedWishlistRank = 0;
                         ReservedDelayMs = null;
                         if (reservationCts == cts) reservationCts = null;
                         cts.Dispose();
@@ -985,27 +1343,37 @@ namespace HexSwap
                     }
                 }
                 if (stopped || seq != reservationSeq) return false;
+                return await ExecuteSwap(id, readyAt, 0);
             }
-            return await ExecuteSwap(id, readyAt);
-        }
-
-        async Task<bool> ExecuteSwap(int id, long? readyAt)
-        {
-            if (stopped) return false;
-            if (client == null || Pending != 0 || !Supported ||
-                Phase != "ChampSelect" || Current <= 0 || !Bench.Contains(id))
-            {
-                Log("未发送 · 选人状态已变化 · " + Name(id), true);
-                return false;
-            }
-
             if (SwapWaitMs > 0)
             {
                 Log("未发送 · 操作过快 · " + Name(id), true);
                 return false;
             }
+            PauseWishlistOnManualAction();
+            return await ExecuteSwap(id, readyAt, 0);
+        }
+
+        async Task<bool> ExecuteSwap(int id, long? readyAt, int wishlistRank)
+        {
+            string sourcePrefix = wishlistRank > 0 ? "心愿 #" + wishlistRank + " " : "";
+            if (stopped) return false;
+            if (client == null || Pending != 0 || !Supported ||
+                Phase != "ChampSelect" || Current <= 0 || !Bench.Contains(id))
+            {
+                Log(sourcePrefix + "未发送 · 选人状态已变化 · " + Name(id), true);
+                return false;
+            }
+
+            if (SwapWaitMs > 0)
+            {
+                Log(sourcePrefix + "未发送 · 操作过快 · " + Name(id), true);
+                return false;
+            }
             // A rejected click must not discard a valid pending reservation.
             if (Reserved != 0) ClearReservation(null, false, false);
+            int entryId;
+            benchEntryId.TryGetValue(id, out entryId);
             var connection = client;
             hasSwapped = true;
             lastSwapAtMs = NowMs();
@@ -1017,6 +1385,7 @@ namespace HexSwap
             long sentAt = NowMs();
             bool confirming = false;
             bool swapFailed = false;
+            bool succeeded = false;
             try
             {
                 try
@@ -1048,12 +1417,14 @@ namespace HexSwap
                     SetRoster(session);
                     if (Current == id)
                     {
-                        Log("已换到" + Name(id) + SwapTiming(readyAt, sentAt), false);
+                        succeeded = true;
+                        Log(sourcePrefix + "已换到" + Name(id) + SwapTiming(readyAt, sentAt), false);
                         return true;
                     }
                     if (!Bench.Contains(id)) break;
                 }
-                Log("未确认换到" + Name(id) + SwapTiming(readyAt, sentAt) + " · 请查看客户端", true);
+                Log(sourcePrefix + "未确认换到" + Name(id) + SwapTiming(readyAt, sentAt) + " · 请查看客户端", true);
+                if (wishlistRank > 0) RecordWishlistFailure(id, entryId, wishlistRank, false);
             }
             catch (Exception ex)
             {
@@ -1061,7 +1432,12 @@ namespace HexSwap
                 var failure = ex as ClientError;
                 string reason = confirming ? "确认失败" : "请求失败";
                 string status = failure == null ? "请查看客户端" : "HTTP " + failure.Code;
-                if (!stopped) Log(reason + " · " + status + SwapTiming(readyAt, sentAt) + " · " + Name(id), true);
+                if (!stopped) Log(sourcePrefix + reason + " · " + status + SwapTiming(readyAt, sentAt) + " · " + Name(id), true);
+                if (wishlistRank > 0)
+                {
+                    bool immediateSkip = failure != null && failure.Code >= 400 && failure.Code < 500;
+                    RecordWishlistFailure(id, entryId, wishlistRank, immediateSkip);
+                }
             }
             finally
             {
@@ -1084,9 +1460,13 @@ namespace HexSwap
                     {
                         var _ = RefreshSelectAfterSwap(connection, selectRevision);
                     }
+                    else if (Phase == "ChampSelect" && Supported)
+                    {
+                        EvaluateWishlist();
+                    }
                 }
             }
-            return false;
+            return succeeded;
         }
 
         async Task RefreshSelectAfterSwap(IClient connection, int expectedSelectRevision)
@@ -1102,6 +1482,12 @@ namespace HexSwap
                 Changed();
             }
             catch (Exception) { }
+            finally
+            {
+                if (!stopped && connection == client && Pending == 0 &&
+                    Phase == "ChampSelect" && Supported)
+                    EvaluateWishlist();
+            }
         }
 
         internal int PollIntervalMs()

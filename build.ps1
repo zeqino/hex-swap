@@ -30,7 +30,7 @@ try {
     }
 } finally { $writer.Close() }
 $wpf = @('PresentationCore','PresentationFramework','WindowsBase') | ForEach-Object { "/r:$fx\WPF\$_.dll" }
-$wpf += @('/r:System.Windows.Forms.dll','/r:System.Drawing.dll','src\HeroCatalog.cs',
+$wpf += @('/r:System.Windows.Forms.dll','/r:System.Drawing.dll','src\HeroCatalog.cs','src\WishlistWindow.cs',
   '/win32icon:output\HexSwap.ico','/win32manifest:src\app.manifest')
 $appOut = Join-Path $outDir 'HexSwap.exe'
 & $csc /target:winexe "/out:$appOut" @common @wpf /r:System.Xaml.dll /resource:output\Heroes.resources,Heroes.resources /resource:src\Main.xaml,Main.xaml src\App.cs

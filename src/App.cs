@@ -21,8 +21,8 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("海克斯秒换")]
 [assembly: AssemblyProduct("HexSwap")]
-[assembly: AssemblyVersion("1.5.0.0")]
-[assembly: AssemblyFileVersion("1.5.0.0")]
+[assembly: AssemblyVersion("1.6.0.0")]
+[assembly: AssemblyFileVersion("1.6.0.0")]
 
 namespace HexSwap
 {
@@ -41,6 +41,8 @@ namespace HexSwap
         internal readonly Engine engine;
         internal readonly Options options;
         readonly bool demo;
+        WishlistWindow wishlistWindow;
+        internal WishlistWindow WishlistPanel { get { return wishlistWindow; } }
         internal Func<Task<LaunchResult>> LaunchGame;
         internal Func<MonitorBounds[]> GetMonitors;
         internal Func<PixelRect?> GetWindowPixelRect;
@@ -163,6 +165,8 @@ namespace HexSwap
                 }
                 if (id != 0 && refreshButtons.ContainsKey(id))
                     refreshButtons[id](false);
+                if (wishlistWindow != null)
+                    wishlistWindow.Refresh();
             };
             engine.Changed = async delegate {
                 Render();
@@ -201,6 +205,12 @@ namespace HexSwap
                 Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= onDisplayChanged;
                 positionSaveTimer.Stop();
                 countdown.Stop();
+                if (wishlistWindow != null)
+                {
+                    var panel = wishlistWindow;
+                    wishlistWindow = null;
+                    try { panel.Close(); } catch (Exception) { }
+                }
                 heroes.Updated = delegate {};
                 engine.Dispose();
             };
@@ -245,6 +255,8 @@ namespace HexSwap
             pin.Checked += onPin;
             pin.Unchecked += onPin;
             ButtonOf("Help").Click += delegate { Help(); };
+            ButtonOf("WishlistBtn").Click += delegate { OpenWishlistWindow(); };
+            ButtonOf("ResumeWishlist").Click += delegate { engine.ResumeWishlistForMatch(); };
             UpdatePin();
             ButtonOf("CreateLobby").Click += async delegate { await engine.CreateMayhemLobby(); };
             var autoAccept = Find<CheckBox>("AutoAccept");
@@ -544,6 +556,45 @@ namespace HexSwap
             catch (Exception) { Log("无法保存，设置仅在本次运行有效",true); }
         }
 
+        internal WishlistWindow OpenWishlistWindow()
+        {
+            if (wishlistWindow != null)
+            {
+                if (wishlistWindow.WindowState == WindowState.Minimized)
+                    wishlistWindow.WindowState = WindowState.Normal;
+                wishlistWindow.Refresh();
+                if (window.ShowActivated) wishlistWindow.Activate();
+                return wishlistWindow;
+            }
+            var panel = new WishlistWindow(window, options, heroes, engine, delegate {
+                Save();
+                engine.UpdateWishlist();
+            });
+            panel.ShowActivated = window.ShowActivated;
+            panel.Closed += delegate {
+                if (wishlistWindow == panel) wishlistWindow = null;
+                if (window.IsLoaded && window.IsVisible && window.ShowActivated)
+                {
+                    try { window.Activate(); } catch (Exception) { }
+                }
+            };
+            wishlistWindow = panel;
+            panel.Show();
+            return panel;
+        }
+
+        void UpdateWishlistUi()
+        {
+            var btn = ButtonOf("WishlistBtn");
+            int count = options.Wishlist == null ? 0 : options.Wishlist.Length;
+            btn.Content = count > 0 ? "心愿 " + count : "心愿单";
+            btn.Foreground = count > 0 ? (options.AutoWishlist ? Mint : Gold) : Dim;
+            btn.ToolTip = count > 0
+                ? "管理英雄心愿单（已添加 " + count + " 个 · " + (options.AutoWishlist ? "自动预约已开启" : "仅高亮显示") + "）"
+                : "管理有序英雄心愿单与自动预约开关";
+            if (wishlistWindow != null) wishlistWindow.Refresh();
+        }
+
         void UpdateDelayControls()
         {
             var range = Find<StackPanel>("DelayRange");
@@ -644,6 +695,7 @@ namespace HexSwap
                 "开启「延迟换人」后，自己选完就能预约。即使我方 5 人已选完，也要等客户端确认初选阶段结束，首批候补英雄才统一开始 3 秒冷却。之后新上架的英雄单独计时。\n\n" +
                 "头像右下角显示剩余冷却秒数。冷却结束后点击立即换人。提前预约会在冷却后增加附加延迟（默认 120~200 毫秒，范围 0~1000 毫秒）。按回车或离开两个输入框保存。上下限相等时使用固定延迟。再次点击同一英雄可取消预约。关闭「延迟换人」后点击立即换人。两次请求至少间隔 1 秒。\n\n" +
                 "「计划延迟」在点击预约时确定。预约期间修改延迟，下次预约生效。「实际延迟」从冷却结束算到发出请求，不含初选和冷却时间。立即换人只显示结果。悬停或按 Tab 进入记录后用上下键查看全文。\n\n" +
+                "点击「心愿单」可按优先级顺序管理心愿英雄（#1 最高）。候补席中的心愿英雄始终显示金色边框与 #1/#2 顺位角标。开启「心愿单自动预约」（默认关闭）后，候补席出现更高顺位心愿英雄时会自动预约/换人，支持向上升级（如 #2 升至 #1，绝不反向降级），并始终严格优先顺位最靠前的目标；手动预约不会被覆盖，手动换人或取消自动预约后本局自动暂停，可点击「恢复本局」或待下一局自动恢复。\n\n" +
                 "英雄名称和头像自动跟随本机游戏客户端更新。读取失败时优先使用缓存，其次使用内置资料。\n\n" +
                 "若提示权限不足，请用相同权限运行客户端和工具。客户端更新可能导致连接失败。第三方自动化可能违反游戏规则，带来账号处罚风险。\n\n" +
                 "启动时添加 --demo 参数可离线试用，不会修改正式设置。\n\n" +
@@ -823,8 +875,20 @@ namespace HexSwap
         void UpdateBenchTip()
         {
             var tip = Label("Tip");
+            var resume = ButtonOf("ResumeWishlist");
+            bool wishlistPaused = options.AutoWishlist && engine.WishlistPausedForMatch &&
+                engine.Phase == "ChampSelect" && engine.Supported;
+            resume.Visibility = wishlistPaused ? Visibility.Visible : Visibility.Collapsed;
             tip.Foreground = Dim;
-            if (engine.Bench.Length == 0) tip.Text = "";
+            if (engine.Bench.Length == 0)
+            {
+                if (wishlistPaused)
+                {
+                    tip.Text = "本局心愿自动预约已暂停";
+                    tip.Foreground = Gold;
+                }
+                else tip.Text = "";
+            }
             else if (engine.Pending != 0)
             {
                 tip.Text = "正在换英雄…";
@@ -832,13 +896,29 @@ namespace HexSwap
             }
             else if (engine.Reserved != 0)
             {
-                tip.Text = "已预约 " + Name(engine.Reserved) + " · 本次 +" + engine.ReservedDelayMs + "ms" +
-                    (engine.WaitingForInitialPicks ? " · 等初选结束" : "") + " · 再点取消";
+                if (engine.ReservedByWishlist)
+                {
+                    string delayPart = engine.ReservedDelayMs.HasValue && engine.ReservedDelayMs.Value > 0
+                        ? " · 本次 +" + engine.ReservedDelayMs.Value + "ms" : "";
+                    tip.Text = "心愿 #" + engine.ReservedWishlistRank + " 自动预约 " + Name(engine.Reserved) + delayPart +
+                        (engine.WaitingForInitialPicks ? " · 等初选结束" : "") + " · 再点取消";
+                }
+                else
+                {
+                    tip.Text = "已预约 " + Name(engine.Reserved) + " · 本次 +" + engine.ReservedDelayMs + "ms" +
+                        (engine.WaitingForInitialPicks ? " · 等初选结束" : "") +
+                        (wishlistPaused ? " · 心愿已暂停" : " · 再点取消");
+                }
                 tip.Foreground = Gold;
             }
             else if (engine.Current <= 0)
             {
                 tip.Text = "请先在游戏中选择初始英雄";
+                tip.Foreground = Gold;
+            }
+            else if (wishlistPaused)
+            {
+                tip.Text = "本局心愿自动预约已暂停 · 点击右侧恢复";
                 tip.Foreground = Gold;
             }
             else if (options.DelaySwap && engine.WaitingForInitialPicks)
@@ -867,6 +947,7 @@ namespace HexSwap
                 Log(engine.Error==0 ? "已连接英雄联盟客户端" : "客户端未连接，正在自动重试",engine.Error!=0);
             lastStatus=status;
             UpdatePin();
+            UpdateWishlistUi();
             Describe();
             if (previousHero!=engine.Current)
             {
@@ -902,7 +983,16 @@ namespace HexSwap
                     CornerRadius=new CornerRadius(4),Padding=new Thickness(4,1,4,1),Margin=new Thickness(3),
                     HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Bottom,
                     IsHitTestVisible=false};
-                portrait.Child=badge;
+                var wishRankText = new TextBlock {FontSize=10,FontWeight=FontWeights.Bold,
+                    Foreground=(Brush)window.Resources["Field"],HorizontalAlignment=HorizontalAlignment.Center};
+                var wishBadge = new Border {Tag="WishlistBadge",Child=wishRankText,Background=Gold,
+                    CornerRadius=new CornerRadius(4),Padding=new Thickness(4,0,4,1),Margin=new Thickness(2),
+                    HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Top,
+                    Visibility=Visibility.Collapsed,IsHitTestVisible=false};
+                var overlay = new Grid();
+                overlay.Children.Add(badge);
+                overlay.Children.Add(wishBadge);
+                portrait.Child=overlay;
                 var stack=new StackPanel();
                 stack.Children.Add(portrait);
                 var label = new TextBlock { FontSize=12, HorizontalAlignment=HorizontalAlignment.Center,
@@ -912,32 +1002,42 @@ namespace HexSwap
                     Foreground=Brushes.White};
                 // Preserve focus and any click in progress while the image loads.
                 int lastSeconds = -1;
+                int lastWishRank = -1;
                 bool wasBlocked = false;
                 refreshButtons[id] = timerOnly => {
                     int remaining = options.DelaySwap ? (int)((engine.CooldownRemainingMs(id)+999)/1000) : 0;
+                    int wishRank = options.WishlistRank(id);
                     bool reserved = engine.Reserved == id;
                     bool canReserve = options.DelaySwap && (engine.WaitingForInitialPicks || remaining>0);
                     bool blocked = swapWaitTenths>0 && !reserved && !canReserve;
-                    if (timerOnly && remaining==lastSeconds && blocked==wasBlocked) return remaining>0;
+                    if (timerOnly && remaining==lastSeconds && blocked==wasBlocked && wishRank==lastWishRank) return remaining>0;
                     lastSeconds=remaining;
+                    lastWishRank=wishRank;
                     wasBlocked=blocked;
                     button.IsEnabled=!blocked;
                     portrait.Opacity=blocked ? .55 : 1;
                     badge.Visibility=remaining>0 ? Visibility.Visible : Visibility.Collapsed;
                     seconds.Text=remaining>0 ? remaining+"秒" : "";
+                    wishBadge.Visibility=wishRank>0 ? Visibility.Visible : Visibility.Collapsed;
+                    wishRankText.Text=wishRank>0 ? "#"+wishRank : "";
                     var pic=heroes.ImageOf(id);
                     var prior=portrait.Background as ImageBrush;
                     if (pic==null) portrait.Background=Brushes.DarkSlateGray;
                     else if (prior==null || prior.ImageSource!=pic) portrait.Background=new ImageBrush(pic);
-                    portrait.BorderBrush=reserved ? Gold : Brushes.Transparent;
-                    portrait.BorderThickness=reserved ? new Thickness(2) : new Thickness(0);
+                    bool highlighted = reserved || wishRank>0;
+                    portrait.BorderBrush=highlighted ? Gold : Brushes.Transparent;
+                    portrait.BorderThickness=highlighted ? new Thickness(2) : new Thickness(0);
                     label.Text=Name(id);
-                    label.Foreground=reserved ? Gold : blocked ? Dim : Brushes.White;
+                    label.Foreground=reserved ? Gold : blocked ? Dim : wishRank>0 ? Gold : Brushes.White;
                     string action=reserved ? "取消预约" : canReserve ? "预约换为" : blocked ? "暂不能换为" : "立即换为";
                     string timing=remaining>0 ? "，冷却剩余 "+remaining+" 秒" : "";
-                    button.ToolTip=reserved ? "已预约 "+label.Text+timing+"（点击取消预约）"
-                        : action+" "+label.Text+"  "+heroes.Title(id)+timing;
-                    System.Windows.Automation.AutomationProperties.SetName(button,action+label.Text+timing);
+                    string wishNote=wishRank>0 ? "，心愿 #"+wishRank : "";
+                    button.ToolTip=reserved
+                        ? (engine.ReservedByWishlist
+                            ? "心愿 #"+engine.ReservedWishlistRank+" 自动预约 "+label.Text+timing+"（点击取消并暂停本局）"
+                            : "已预约 "+label.Text+timing+"（点击取消预约）")
+                        : (wishRank>0 ? "心愿 #"+wishRank+" · " : "")+action+" "+label.Text+"  "+heroes.Title(id)+timing;
+                    System.Windows.Automation.AutomationProperties.SetName(button,action+label.Text+wishNote+timing);
                     return remaining>0;
                 };
                 button.Click += async delegate { await engine.Swap(id); };

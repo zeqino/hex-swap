@@ -17,6 +17,7 @@ class Tests : Demo
     bool failReturn;
     TaskCompletionSource<bool> pendingReturn;
     bool unavailable, failAccept, failAccept500, failSwap;
+    Func<int, int> swapErrorForHero;
     Action onCheck;
     TaskCompletionSource<bool> pending;
 
@@ -45,6 +46,11 @@ class Tests : Demo
     {
         swaps++;
         if (pending != null) await pending.Task;
+        if (swapErrorForHero != null)
+        {
+            int code = swapErrorForHero(id);
+            if (code != 0) throw new ClientError(code);
+        }
         if (failSwap) throw new ClientError(500);
         if (unavailable) { Heroes = new[] { 103, 99 }; return; }
         await base.Swap(id);
@@ -1701,6 +1707,473 @@ class Tests : Demo
             Assert(!Engine.IsInGamePhase(p), "non-game phase not treated as in-game: " + (p ?? "<null>"));
     }
 
+    static void TestWishlistOptionsSerialization()
+    {
+        var defaults = new Options();
+        Assert(!defaults.AutoWishlist && defaults.Wishlist != null && defaults.Wishlist.Length == 0,
+            "wishlist defaults to empty list and AutoWishlist=false");
+
+        var dirty = new Options { Wishlist = new[] { 81, 0, -5, 222, 81, 99, -1, 222 }, AutoWishlist = true };
+        dirty.Normalize();
+        Assert(dirty.Wishlist.SequenceEqual(new[] { 81, 222, 99 }),
+            "Options.Normalize deduplicates, filters <=0 and preserves wishlist order");
+        Assert(dirty.WishlistRank(81) == 1 && dirty.WishlistRank(222) == 2 &&
+            dirty.WishlistRank(99) == 3 && dirty.WishlistRank(103) == 0 && dirty.WishlistRank(0) == 0,
+            "WishlistRank returns 1-based rank or 0 for non-wishlist");
+        Assert(dirty.IsHigherWishlistPriority(81, 103) && dirty.IsHigherWishlistPriority(99, 103) &&
+            dirty.IsHigherWishlistPriority(81, 222) && dirty.IsHigherWishlistPriority(222, 99) &&
+            !dirty.IsHigherWishlistPriority(99, 222) && !dirty.IsHigherWishlistPriority(222, 222) &&
+            !dirty.IsHigherWishlistPriority(103, 81) && !dirty.IsHigherWishlistPriority(103, 45),
+            "IsHigherWishlistPriority enforces #1 > #2 > #3 > non-wishlist");
+
+        string config = Path.GetTempFileName();
+        try
+        {
+            dirty.Save(config);
+            var reloaded = Options.Read(config);
+            Assert(reloaded.AutoWishlist && reloaded.Wishlist.SequenceEqual(new[] { 81, 222, 99 }),
+                "Options saves and reloads ordered Wishlist and AutoWishlist=true");
+
+            // Legacy settings.json without Wishlist or AutoWishlist
+            File.WriteAllText(config, "{\"AutoAccept\":true,\"DelaySwap\":true,\"Pinned\":true}");
+            var legacy = Options.Read(config);
+            Assert(!legacy.AutoWishlist && legacy.Wishlist != null && legacy.Wishlist.Length == 0,
+                "legacy settings without wishlist fields default to AutoWishlist=false and empty list");
+
+            // Null/dirty Wishlist in JSON normalizes cleanly
+            File.WriteAllText(config, "{\"Wishlist\":[157,0,-2,157,81],\"AutoWishlist\":true}");
+            var cleaned = Options.Read(config);
+            Assert(cleaned.AutoWishlist && cleaned.Wishlist.SequenceEqual(new[] { 157, 81 }),
+                "Options.Read normalizes dirty Wishlist arrays from JSON");
+
+            File.WriteAllText(config, "{\"Wishlist\":null}");
+            var nullList = Options.Read(config);
+            Assert(!nullList.AutoWishlist && nullList.Wishlist != null && nullList.Wishlist.Length == 0,
+                "Options.Read handles null Wishlist safely");
+
+            File.WriteAllText(config, "{");
+            var corrupt = Options.Read(config);
+            Assert(!corrupt.AutoWishlist && corrupt.Wishlist != null && corrupt.Wishlist.Length == 0,
+                "corrupt settings fail closed with AutoWishlist=false");
+        }
+        finally { File.Delete(config); }
+    }
+
+    static async Task TestWishlistAutoSwapAndUpgrading()
+    {
+        // 1. Holding non-wishlist hero -> auto-reserves in BAN_PICK, waits for FINALIZATION + 3s + extraMs, swaps with source log
+        var client = new Tests { Heroes = new[] { 103, 81, 222 } };
+        client.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        var prefs = new Options
+        {
+            AutoAccept = false,
+            DelaySwap = true,
+            DelayMinMs = 150,
+            DelayMaxMs = 150,
+            Wishlist = new[] { 81, 222, 99 },
+            AutoWishlist = true
+        };
+        long now = 1000;
+        var delays = new List<int>();
+        var gate = new TaskCompletionSource<bool>();
+        var logs = new List<string>();
+
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.NowMs = () => now;
+            app.DelayAsync = async (ms, ct) => {
+                delays.Add(ms);
+                var g = gate;
+                if (g != null)
+                {
+                    using (ct.Register(() => g.TrySetCanceled()))
+                        await g.Task;
+                }
+                now += ms;
+            };
+            app.Log = (msg, err) => logs.Add(msg);
+
+            // Connect in Lobby first, then enter ChampSelect in BAN_PICK
+            client.Session.phase = "Lobby";
+            await app.Poll();
+            client.Session.phase = "ChampSelect";
+            app.HandleEvent(new ClientEvent { Kind = EventKind.Flow, Flow = client.Session });
+            var banPick = await client.Select();
+            banPick.timer.phase = "BAN_PICK";
+            app.HandleEvent(new ClientEvent { Kind = EventKind.Select, Select = banPick });
+
+            Assert(app.Reserved == 81 && app.ReservedByWishlist && app.ReservedWishlistRank == 1 &&
+                app.WaitingForInitialPicks && client.swaps == 0,
+                "wishlist auto-reserves #1 during BAN_PICK without premature swap");
+            Assert(logs.Any(m => m.Contains("心愿 #1")), "wishlist auto-reservation logs #1 source");
+
+            var finalSel = await client.Select();
+            finalSel.timer.phase = "FINALIZATION";
+            app.HandleEvent(new ClientEvent { Kind = EventKind.Select, Select = finalSel });
+            for (int i = 0; i < 40 && delays.Count == 0; i++) await Task.Delay(5);
+            Assert(delays.Count == 1 && delays[0] == 3150 && client.swaps == 0,
+                "wishlist waits full 3s cooldown + configured extra delay after FINALIZATION");
+            gate.SetResult(true);
+            for (int i = 0; i < 40 && app.Current != 81; i++) await Task.Delay(5);
+            Assert(app.Current == 81 && client.swaps == 1 && !app.ReservedByWishlist && app.Reserved == 0,
+                "wishlist swaps non-wishlist hero to #1 once cooldown + delay elapses");
+            Assert(logs.Any(m => m.Contains("心愿 #1") && m.Contains("已换到#81")),
+                "wishlist swap success log records #1 source");
+        }
+
+        // 2. Holding #2: #3 on bench NEVER downgrades; #1 upgrades #2 -> #1 and NEVER bounces back to #2
+        client = new Tests { Heroes = new[] { 222, 99 } };
+        client.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        now = 10000;
+        gate = null;
+        delays.Clear();
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.NowMs = () => now;
+            app.DelayAsync = async (ms, ct) => {
+                delays.Add(ms);
+                var g = gate;
+                if (g != null)
+                {
+                    using (ct.Register(() => g.TrySetCanceled()))
+                        await g.Task;
+                }
+                now += ms;
+            };
+
+            await app.Poll();
+            Assert(app.Current == 222 && app.Reserved == 0 && client.swaps == 0,
+                "holding #2 ignores cooling #3 on bench");
+            now += 5000;
+            await app.Poll();
+            Assert(app.Current == 222 && app.Reserved == 0 && client.swaps == 0,
+                "holding #2 never downgrades to ready #3 on bench");
+
+            // #1 arrives on bench -> auto-upgrades #2 -> #1
+            gate = new TaskCompletionSource<bool>();
+            client.Heroes = new[] { 222, 99, 81 };
+            await app.Poll();
+            Assert(app.Reserved == 81 && app.ReservedByWishlist && app.ReservedWishlistRank == 1 && client.swaps == 0,
+                "holding #2 auto-reserves newly arrived #1");
+            gate.SetResult(true);
+            for (int i = 0; i < 40 && app.Current != 81; i++) await Task.Delay(5);
+            Assert(app.Current == 81 && client.swaps == 1 && app.Bench.Contains(222) && app.CooldownRemainingMs(222) == 0,
+                "upgraded from #2 to #1 with #2 dropped onto bench at 0ms cooldown");
+
+            // Even after throttle passes and multiple polls, #1 NEVER bounces back to #2 or #3
+            gate = null;
+            now += 5000;
+            await app.Poll();
+            await app.Poll();
+            Assert(app.Current == 81 && app.Reserved == 0 && client.swaps == 1,
+                "holding #1 never bounces back to dropped #2 or #3");
+        }
+    }
+
+    static async Task TestWishlistPurePrioritySwitchAndFallback()
+    {
+        // 1. Pure rank priority: ready #2 + cooling #1 -> strictly locks #1; when #1 leaves -> auto falls back to #2
+        var client = new Tests { Heroes = new[] { 103, 222 } };
+        client.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        var prefs = new Options
+        {
+            AutoAccept = false,
+            DelaySwap = true,
+            DelayMinMs = 120,
+            DelayMaxMs = 120,
+            Wishlist = new[] { 81, 222 },
+            AutoWishlist = false
+        };
+        long now = 5000;
+        TaskCompletionSource<bool> gate = null;
+        var logs = new List<string>();
+
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.NowMs = () => now;
+            app.DelayAsync = async (ms, ct) => {
+                var g = gate;
+                if (g != null)
+                {
+                    using (ct.Register(() => g.TrySetCanceled()))
+                        await g.Task;
+                }
+                now += ms;
+            };
+            app.Log = (msg, err) => logs.Add(msg);
+
+            await app.Poll();
+            now += 4000; // #2 (222) is now completely ready (0ms cooldown)
+            Assert(app.CooldownRemainingMs(222) == 0, "#2 is ready before #1 arrives");
+
+            // #1 (81) arrives with 3000ms cooldown; enable AutoWishlist simultaneously
+            gate = new TaskCompletionSource<bool>();
+            prefs.AutoWishlist = true;
+            client.Heroes = new[] { 103, 222, 81 };
+            await app.Poll();
+            Assert(app.CooldownRemainingMs(222) == 0 && app.CooldownRemainingMs(81) == 3000,
+                "bench has ready #2 and cooling #1");
+            Assert(app.Reserved == 81 && app.ReservedByWishlist && app.ReservedWishlistRank == 1 && client.swaps == 0,
+                "pure rank priority locks cooling #1 instead of grabbing ready #2");
+
+            // #1 leaves bench (teammate took it) -> does NOT pause and seamlessly swaps ready #2
+            gate = null;
+            client.Heroes = new[] { 103, 222 };
+            await app.Poll();
+            for (int i = 0; i < 40 && app.Current != 222; i++) await Task.Delay(5);
+            Assert(!app.WishlistPausedForMatch && app.Current == 222 && client.swaps == 1,
+                "after #1 leaves bench, auto-wishlist stays active and seamlessly falls back to #2");
+            Assert(logs.Any(m => m.Contains("心愿 #1") && m.Contains("未抢到")),
+                "missed #1 logs wishlist source");
+        }
+
+        // 2. Auto-reserving #2 -> #1 appears mid-wait -> cancels #2 and switches to #1
+        client = new Tests { Heroes = new[] { 103, 222 } };
+        client.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        prefs.AutoWishlist = true;
+        now = 20000;
+        var gate2 = new TaskCompletionSource<bool>();
+        var gate1 = new TaskCompletionSource<bool>();
+        int delayIdx = 0;
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.NowMs = () => now;
+            app.DelayAsync = async (ms, ct) => {
+                var g = delayIdx++ == 0 ? gate2 : gate1;
+                using (ct.Register(() => g.TrySetCanceled()))
+                    await g.Task;
+                now += ms;
+            };
+            await app.Poll();
+            Assert(app.Reserved == 222 && app.ReservedByWishlist && app.ReservedWishlistRank == 2 && client.swaps == 0,
+                "initially auto-reserves #2 while #1 is absent");
+
+            now += 500;
+            client.Heroes = new[] { 103, 222, 81 };
+            await app.Poll();
+            Assert(app.Reserved == 81 && app.ReservedByWishlist && app.ReservedWishlistRank == 1 &&
+                !app.WishlistPausedForMatch && client.swaps == 0,
+                "switches auto-reservation from #2 to newly arrived #1 without pausing");
+
+            gate1.SetResult(true);
+            for (int i = 0; i < 40 && app.Current != 81; i++) await Task.Delay(5);
+            Assert(app.Current == 81 && client.swaps == 1,
+                "switched #1 reservation executes swap cleanly");
+        }
+
+        // 3. #1 fails with HTTP 409 (grabbed on race) -> stays active, waits 1s throttle, seamlessly falls back to #2
+        client = new Tests { Heroes = new[] { 103, 222, 81 } };
+        client.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        client.swapErrorForHero = id => {
+            if (id == 81)
+            {
+                client.Heroes = new[] { 103, 222 };
+                return 409;
+            }
+            return 0;
+        };
+        now = 30000;
+        var throttleGate = new TaskCompletionSource<bool>();
+        var recordedWaits = new List<int>();
+        prefs.AutoWishlist = false;
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.NowMs = () => now;
+            app.DelayAsync = async (ms, ct) => {
+                recordedWaits.Add(ms);
+                using (ct.Register(() => throttleGate.TrySetCanceled()))
+                    await throttleGate.Task;
+                now += ms;
+            };
+            await app.Poll();
+            now += 5000; // Both 81 and 222 are ready
+            prefs.AutoWishlist = true;
+            app.UpdateWishlist();
+            for (int i = 0; i < 40 && app.Reserved != 222; i++) await Task.Delay(5);
+            Assert(!app.WishlistPausedForMatch && client.swaps == 1 &&
+                app.Reserved == 222 && app.ReservedByWishlist && recordedWaits.Single() == 1000,
+                "after #1 gets HTTP 409, auto-wishlist falls back to #2 and respects 1s throttle");
+
+            throttleGate.SetResult(true);
+            for (int i = 0; i < 40 && app.Current != 222; i++) await Task.Delay(5);
+            Assert(app.Current == 222 && client.swaps == 2,
+                "fallback #2 swaps cleanly after 1s throttle");
+        }
+    }
+
+    static async Task TestWishlistManualOverridePauseAndAntiLoop()
+    {
+        // 1. Active manual reservation is NEVER overridden by wishlist
+        var client = new Tests { Heroes = new[] { 103, 99 } };
+        client.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        var prefs = new Options
+        {
+            AutoAccept = false,
+            DelaySwap = true,
+            DelayMinMs = 150,
+            DelayMaxMs = 150,
+            Wishlist = new[] { 81, 222 },
+            AutoWishlist = false
+        };
+        long now = 1000;
+        var manualGate = new TaskCompletionSource<bool>();
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.NowMs = () => now;
+            app.DelayAsync = async (ms, ct) => {
+                using (ct.Register(() => manualGate.TrySetCanceled()))
+                    await manualGate.Task;
+                now += ms;
+            };
+            await app.Poll();
+            var manualSwap = app.Swap(99);
+            Assert(app.Reserved == 99 && !app.ReservedByWishlist, "manual reservation active on non-wishlist hero");
+
+            // Enable AutoWishlist and add #1 on bench while manual reservation is active
+            prefs.AutoWishlist = true;
+            client.Heroes = new[] { 103, 99, 81 };
+            await app.Poll();
+            app.UpdateWishlist();
+            Assert(app.Reserved == 99 && !app.ReservedByWishlist && client.swaps == 0,
+                "wishlist never overrides or cancels active manual reservation");
+
+            app.CancelReservation();
+            Assert(!await manualSwap, "manual reservation cancels cleanly");
+        }
+
+        // 2. Manual swap pauses match; ResumeWishlistForMatch restores; cancelling wishlist auto-reservation pauses until next ChampSelect
+        client = new Tests { Heroes = new[] { 222, 99 } };
+        client.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        prefs.AutoWishlist = true;
+        now = 10000;
+        TaskCompletionSource<bool> gate = null;
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.NowMs = () => now;
+            app.DelayAsync = async (ms, ct) => {
+                var g = gate;
+                if (g != null)
+                {
+                    using (ct.Register(() => g.TrySetCanceled()))
+                        await g.Task;
+                }
+                now += ms;
+            };
+            await app.Poll();
+            now += 5000; // 99 is ready
+            // User manually swaps from #2 (222) to non-wishlist 99 -> pauses match so #2 isn't snatched back
+            Assert(await app.Swap(99) && app.Current == 99 && app.WishlistPausedForMatch,
+                "manual swap immediately pauses wishlist auto-reservation for current match");
+
+            now += 5000;
+            client.Heroes = new[] { 99, 222, 81 };
+            await app.Poll();
+            Assert(app.Current == 99 && app.Reserved == 0 && client.swaps == 1,
+                "paused match does not auto-swap even when #1 arrives");
+
+            // Manual resume immediately re-enables wishlist for this match
+            gate = new TaskCompletionSource<bool>();
+            app.ResumeWishlistForMatch();
+            Assert(!app.WishlistPausedForMatch && app.Reserved == 81 && app.ReservedByWishlist,
+                "ResumeWishlistForMatch re-enables and reserves #1 immediately");
+
+            // User manually cancels wishlist reservation by clicking #1 again -> pauses match
+            Assert(!await app.Swap(81) && app.Reserved == 0 && app.WishlistPausedForMatch,
+                "manually cancelling wishlist reservation pauses current match");
+            now += 5000;
+            await app.Poll();
+            Assert(app.Reserved == 0 && client.swaps == 1,
+                "remains paused across polls after manual cancellation");
+
+            // Entering next ChampSelect resets pause automatically
+            client.Session.phase = "Lobby";
+            await app.Poll();
+            Assert(!app.WishlistPausedForMatch, "leaving ChampSelect clears match pause");
+            client.Session.phase = "ChampSelect";
+            client.Heroes = new[] { 103, 81 };
+            gate = new TaskCompletionSource<bool>();
+            await app.Poll();
+            Assert(!app.WishlistPausedForMatch && app.Reserved == 81 && app.ReservedByWishlist,
+                "new ChampSelect automatically re-arms wishlist");
+            app.Dispose();
+        }
+
+        // 3. Anti-loop / anti-spam protection on repeated failures for unchanged bench entry
+        // 3a: 4xx error skips entry immediately and falls back to #2
+        client = new Tests { Heroes = new[] { 103, 81, 222 } };
+        client.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        client.swapErrorForHero = id => id == 81 ? 403 : 0; // 81 rejected (e.g. unowned) and stays on bench
+        prefs = new Options { AutoAccept = false, DelaySwap = true, DelayMinMs = 0, DelayMaxMs = 0, Wishlist = new[] { 81, 222 }, AutoWishlist = false };
+        now = 20000;
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.NowMs = () => now;
+            app.DelayAsync = (ms, ct) => { now += ms; return Task.FromResult(0); };
+            await app.Poll();
+            now += 5000; // both ready
+            prefs.AutoWishlist = true;
+            app.UpdateWishlist();
+            for (int i = 0; i < 40 && app.Current != 222; i++) await Task.Delay(5);
+            Assert(app.Current == 222 && client.swaps == 2,
+                "4xx on #1 immediately skips unchanged entry and falls back to #2");
+            // Further polls while #1 stays on bench must NOT spam #1 again
+            now += 20000;
+            await app.Poll();
+            await app.Poll();
+            Assert(app.Current == 222 && client.swaps == 2,
+                "unchanged 4xx-rejected #1 entry is never retried across polls");
+        }
+
+        // 3b: 5xx repeated failure on same bench entry enforces cooldown and caps retries at 2
+        client = new Tests { Heroes = new[] { 103, 81 }, failSwap = true };
+        client.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        prefs = new Options { AutoAccept = false, DelaySwap = true, DelayMinMs = 0, DelayMaxMs = 0, Wishlist = new[] { 81 }, AutoWishlist = false };
+        now = 50000;
+        var errLogs = new List<string>();
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.NowMs = () => now;
+            app.DelayAsync = (ms, ct) => { now += ms; return Task.FromResult(0); };
+            app.Log = (msg, err) => { if (err) errLogs.Add(msg); };
+            await app.Poll();
+            now += 5000;
+            prefs.AutoWishlist = true;
+            app.UpdateWishlist();
+            for (int i = 0; i < 40 && client.swaps < 1; i++) await Task.Delay(5);
+            Assert(client.swaps == 1, "first 5xx attempt executed once");
+
+            // Within 5s failure cooldown: repeated polls do NOT retry
+            now += 2000;
+            await app.Poll();
+            await app.Poll();
+            Assert(client.swaps == 1, "5xx failure cooldown suppresses immediate retries");
+
+            // After 5s cooldown: second attempt fails and permanently skips current bench entry
+            now += 4000;
+            await app.Poll();
+            for (int i = 0; i < 40 && client.swaps < 2; i++) await Task.Delay(5);
+            Assert(client.swaps == 2 && errLogs.Any(m => m.Contains("跳过")),
+                "second 5xx failure skips unchanged bench entry");
+
+            // Even 60s later across many polls, unchanged entry is NOT spammed
+            now += 60000;
+            await app.Poll();
+            await app.Poll();
+            await app.Poll();
+            Assert(client.swaps == 2, "permanently skipped bench entry causes zero further API calls");
+
+            // If 81 leaves bench and later re-enters as a new bench entry, it is eligible again
+            client.Heroes = new[] { 103 };
+            await app.Poll();
+            client.failSwap = false;
+            client.Heroes = new[] { 103, 81 };
+            await app.Poll();
+            for (int i = 0; i < 40 && app.Current != 81; i++) await Task.Delay(5);
+            Assert(app.Current == 81 && client.swaps == 3,
+                "re-appearing hero gets a fresh bench entry and swaps cleanly");
+        }
+    }
+
     async Task Run()
     {
         var prefs = new Options();
@@ -1843,6 +2316,10 @@ class Tests : Demo
         await TestWsSubscribeTimeout();
         await TestBoundariesAndEdgeCases();
         TestWindowPlacementAndOptions();
+        TestWishlistOptionsSerialization();
+        await TestWishlistAutoSwapAndUpgrading();
+        await TestWishlistPurePrioritySwitchAndFallback();
+        await TestWishlistManualOverridePauseAndAntiLoop();
     }
 
     static void Main(string[] args)

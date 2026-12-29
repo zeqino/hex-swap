@@ -1,5 +1,7 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -10,6 +12,13 @@ using System.Windows.Media.Imaging;
 
 namespace HexSwap
 {
+    internal sealed class HeroEntry
+    {
+        public int Id;
+        public string Name;
+        public string Title;
+    }
+
     // The client is authoritative. Cached data and bundled resources keep the first
     // render immediate, even if a particular client build lacks the assets API.
     internal sealed class HeroCatalog
@@ -19,6 +28,7 @@ namespace HexSwap
         readonly Dictionary<int,BitmapImage> images = new Dictionary<int,BitmapImage>();
         readonly Dictionary<int,DateTime> nextFetch = new Dictionary<int,DateTime>();
         readonly string directory;
+        int[] bundledIds;
         IHeroAssets source;
         DateTime nextSummary;
         int generation;
@@ -56,6 +66,69 @@ namespace HexSwap
             if (names.TryGetValue(id,out hero))
                 return String.IsNullOrWhiteSpace(hero.description) ? "" : hero.name;
             return bundled.GetString("t"+id) ?? "";
+        }
+
+        int[] GetBundledIds()
+        {
+            if (bundledIds != null) return bundledIds;
+            var ids = new List<int>();
+            try
+            {
+                var set = bundled.GetResourceSet(CultureInfo.InvariantCulture, true, true);
+                if (set != null)
+                {
+                    foreach (DictionaryEntry entry in set)
+                    {
+                        var key = entry.Key as string;
+                        int id;
+                        if (key != null && key.Length > 1 && key[0] == 'n' &&
+                            Int32.TryParse(key.Substring(1), out id) && id > 0)
+                            ids.Add(id);
+                    }
+                }
+            }
+            catch (Exception) { }
+            ids.Sort();
+            bundledIds = ids.ToArray();
+            return bundledIds;
+        }
+
+        public HeroEntry[] AllHeroes()
+        {
+            var idSet = new HashSet<int>(GetBundledIds());
+            foreach (int id in names.Keys)
+                if (id > 0) idSet.Add(id);
+            return idSet.OrderBy(id => id)
+                .Select(id => new HeroEntry { Id = id, Name = Name(id), Title = Title(id) })
+                .ToArray();
+        }
+
+        public HeroEntry[] Search(string query)
+        {
+            var all = AllHeroes();
+            if (String.IsNullOrWhiteSpace(query)) return all;
+            string q = query.Trim();
+            string numQ = q.StartsWith("#", StringComparison.Ordinal) ? q.Substring(1).Trim() : q;
+            var scored = new List<Tuple<int, HeroEntry>>();
+            foreach (var hero in all)
+            {
+                string idText = hero.Id.ToString(CultureInfo.InvariantCulture);
+                int score = -1;
+                if ((numQ.Length > 0 && String.Equals(idText, numQ, StringComparison.OrdinalIgnoreCase)) ||
+                    String.Equals(hero.Name, q, StringComparison.OrdinalIgnoreCase))
+                    score = 0;
+                else if (hero.Name.StartsWith(q, StringComparison.OrdinalIgnoreCase))
+                    score = 1;
+                else if (hero.Name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
+                    score = 2;
+                else if (!String.IsNullOrEmpty(hero.Title) &&
+                    hero.Title.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
+                    score = 3;
+                else if (numQ.Length > 0 && idText.IndexOf(numQ, StringComparison.OrdinalIgnoreCase) >= 0)
+                    score = 4;
+                if (score >= 0) scored.Add(Tuple.Create(score, hero));
+            }
+            return scored.OrderBy(x => x.Item1).ThenBy(x => x.Item2.Id).Select(x => x.Item2).ToArray();
         }
 
         bool Merge(HeroInfo[] entries)

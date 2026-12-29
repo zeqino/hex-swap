@@ -235,6 +235,7 @@ class WindowTests
         Check(w.ActualWidth==390 && w.ActualHeight==378 && input.ActualHeight==24);
         Check(((FrameworkElement)w.Content).LayoutTransform.Value.IsIdentity);
         CheckHit(w,input);
+        CheckHit(w,(Button)w.FindName("WishlistBtn"));
         CheckHit(w,(CheckBox)w.FindName("AutoAccept"));
         CheckHit(w,(CheckBox)w.FindName("AutoReturn"));
         CheckHit(w,(Button)grid.Children[4]);
@@ -803,6 +804,186 @@ class WindowTests
         }
     }
 
+    static Button FindButtonByAutomationName(DependencyObject root, string exactName)
+    {
+        if (root == null) return null;
+        var btn = root as Button;
+        if (btn != null && AutomationProperties.GetName(btn) == exactName) return btn;
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var found = FindButtonByAutomationName(VisualTreeHelper.GetChild(root, i), exactName);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    static Border FindWishlistBadge(Button benchButton)
+    {
+        var stack = (StackPanel)benchButton.Content;
+        var portrait = (Border)stack.Children[0];
+        var overlay = (Grid)portrait.Child;
+        return overlay.Children.OfType<Border>().Single(b => Equals(b.Tag, "WishlistBadge"));
+    }
+
+    static async Task TestWishlistUiAndFlow(App app, Preview demo)
+    {
+        var w = app.window;
+        var engine = app.engine;
+        var grid = (UniformGrid)w.FindName("Bench");
+        var tip = (TextBlock)w.FindName("Tip");
+        var wishBtn = (Button)w.FindName("WishlistBtn");
+        var resumeBtn = (Button)w.FindName("ResumeWishlist");
+        var gold = (Brush)w.Resources["Gold"];
+        var tempSettings = Path.Combine(Path.GetFullPath("output"), "wishlist-settings-" + Guid.NewGuid().ToString("N") + ".json");
+        app.SettingsFile = tempSettings;
+
+        try
+        {
+            // Put app in ChampSelect with known heroes: Current=103, Bench={81,222,99,157}
+            long now = Math.Max(100000, engine.NowMs() + 5000);
+            engine.NowMs = () => now;
+            engine.DelayAsync = (ms, ct) => Task.Delay(System.Threading.Timeout.Infinite, ct);
+            demo.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = Flow.MayhemQueue } } };
+            demo.Heroes = new[] { 103, 81, 222, 99, 157 };
+            engine.Error = 0;
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow, Flow = demo.Session });
+            await engine.Poll();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            Check(wishBtn.Content.ToString() == "心愿单" && resumeBtn.Visibility == Visibility.Collapsed);
+            CheckHit(w, wishBtn);
+
+            // 1. Open Wishlist management panel via button click
+            ((IInvokeProvider)new ButtonAutomationPeer(wishBtn)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var panel = app.WishlistPanel;
+            Check(panel != null && panel.IsVisible && panel.AutoToggle.IsChecked == false);
+            panel.UpdateLayout();
+
+            // Search by live-updated Chinese name (81 was synced to 更新名称 / 探险家 in TestUpdates), title, and numeric ID
+            string name81 = app.heroes.Name(81);
+            panel.SearchBox.Text = name81;
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var addEz = FindButtonByAutomationName(panel.SearchResultsPanel, "添加" + name81);
+            Check(addEz != null && addEz.IsEnabled);
+            ((IInvokeProvider)new ButtonAutomationPeer(addEz)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            panel.SearchBox.Text = "暴走萝莉"; // Title search for Jinx (222)
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var addJinx = FindButtonByAutomationName(panel.SearchResultsPanel, "添加金克丝");
+            Check(addJinx != null && addJinx.IsEnabled);
+            ((IInvokeProvider)new ButtonAutomationPeer(addJinx)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            panel.SearchBox.Text = "99"; // ID search for Lux (99)
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var addLux = FindButtonByAutomationName(panel.SearchResultsPanel, "添加拉克丝");
+            Check(addLux != null && addLux.IsEnabled);
+            ((IInvokeProvider)new ButtonAutomationPeer(addLux)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            Check(app.options.Wishlist.SequenceEqual(new[] { 81, 222, 99 }));
+            Check(Options.Read(tempSettings).Wishlist.SequenceEqual(new[] { 81, 222, 99 }));
+            Check(wishBtn.Content.ToString() == "心愿 3");
+
+            // 2. Verify bench gold highlight & #1/#2/#3 badges even when AutoWishlist is OFF
+            Check(!app.options.AutoWishlist && engine.Reserved == 0);
+            var btn81 = grid.Children.OfType<Button>().Single(b => (int)b.Tag == 81);
+            var btn222 = grid.Children.OfType<Button>().Single(b => (int)b.Tag == 222);
+            var btn99 = grid.Children.OfType<Button>().Single(b => (int)b.Tag == 99);
+            var btn157 = grid.Children.OfType<Button>().Single(b => (int)b.Tag == 157);
+            var portrait81 = (Border)((StackPanel)btn81.Content).Children[0];
+            var portrait222 = (Border)((StackPanel)btn222.Content).Children[0];
+            var portrait157 = (Border)((StackPanel)btn157.Content).Children[0];
+            var badge81 = FindWishlistBadge(btn81);
+            var badge222 = FindWishlistBadge(btn222);
+            var badge99 = FindWishlistBadge(btn99);
+            var badge157 = FindWishlistBadge(btn157);
+
+            Check(portrait81.BorderBrush == gold && portrait81.BorderThickness.Left == 2 &&
+                badge81.Visibility == Visibility.Visible && ((TextBlock)badge81.Child).Text == "#1");
+            Check(portrait222.BorderBrush == gold && portrait222.BorderThickness.Left == 2 &&
+                badge222.Visibility == Visibility.Visible && ((TextBlock)badge222.Child).Text == "#2");
+            Check(badge99.Visibility == Visibility.Visible && ((TextBlock)badge99.Child).Text == "#3");
+            Check(portrait157.BorderBrush == Brushes.Transparent && portrait157.BorderThickness.Left == 0 &&
+                badge157.Visibility == Visibility.Collapsed);
+            Capture(w, "wishlist-highlight");
+
+            // 3. Reorder in Wishlist panel: Top, Up, Down, Delete + persistence
+            panel.UpdateLayout();
+            ((IInvokeProvider)new ButtonAutomationPeer(FindButtonByAutomationName(panel.WishlistItemsPanel, "置顶拉克丝"))).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.options.Wishlist.SequenceEqual(new[] { 99, 81, 222 }) &&
+                Options.Read(tempSettings).Wishlist.SequenceEqual(new[] { 99, 81, 222 }));
+            Check(((TextBlock)badge99.Child).Text == "#1" && ((TextBlock)badge81.Child).Text == "#2");
+
+            panel.UpdateLayout();
+            ((IInvokeProvider)new ButtonAutomationPeer(FindButtonByAutomationName(panel.WishlistItemsPanel, "上移" + name81))).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.options.Wishlist.SequenceEqual(new[] { 81, 99, 222 }));
+
+            panel.UpdateLayout();
+            ((IInvokeProvider)new ButtonAutomationPeer(FindButtonByAutomationName(panel.WishlistItemsPanel, "下移拉克丝"))).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.options.Wishlist.SequenceEqual(new[] { 81, 222, 99 }));
+
+            panel.UpdateLayout();
+            ((IInvokeProvider)new ButtonAutomationPeer(FindButtonByAutomationName(panel.WishlistItemsPanel, "删除拉克丝"))).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.options.Wishlist.SequenceEqual(new[] { 81, 222 }) &&
+                Options.Read(tempSettings).Wishlist.SequenceEqual(new[] { 81, 222 }) &&
+                wishBtn.Content.ToString() == "心愿 2" &&
+                badge99.Visibility == Visibility.Collapsed);
+
+            // 4. Enable AutoWishlist toggle -> persists & auto-reserves cooling #1 (81)
+            var autoPeer = (IToggleProvider)new CheckBoxAutomationPeer(panel.AutoToggle);
+            autoPeer.Toggle();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.options.AutoWishlist && Options.Read(tempSettings).AutoWishlist);
+            Check(engine.Reserved == 81 && engine.ReservedByWishlist && engine.ReservedWishlistRank == 1);
+            Check(tip.Text.Contains("心愿 #1") && tip.Text.Contains("自动预约"));
+
+            // Close wishlist panel -> verifies clean release
+            panel.Close();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.WishlistPanel == null);
+
+            // 5. Clicking auto-reserved #1 cancels it, pauses match, shows paused tip & Resume button
+            btn81.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(engine.Reserved == 0 && engine.WishlistPausedForMatch);
+            Check(resumeBtn.Visibility == Visibility.Visible && tip.Text.Contains("已暂停"));
+            CheckHit(w, resumeBtn);
+            Capture(w, "wishlist-paused");
+
+            // Clicking ResumeWishlist resumes match and immediately re-reserves #1
+            ((IInvokeProvider)new ButtonAutomationPeer(resumeBtn)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(!engine.WishlistPausedForMatch && resumeBtn.Visibility == Visibility.Collapsed);
+            Check(engine.Reserved == 81 && engine.ReservedByWishlist && engine.ReservedWishlistRank == 1);
+
+            // Clean up wishlist settings before subsequent tests
+            app.options.AutoWishlist = false;
+            app.options.Wishlist = new int[0];
+            engine.UpdateWishlist();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(engine.Reserved == 0 && wishBtn.Content.ToString() == "心愿单");
+
+            Console.WriteLine("PASS wishlist UI: bench highlight & rank badges, search/add/reorder/delete/persist, pause banner & one-click resume");
+        }
+        finally
+        {
+            if (app.WishlistPanel != null) app.WishlistPanel.Close();
+            app.options.AutoWishlist = false;
+            app.options.Wishlist = new int[0];
+            engine.UpdateWishlist();
+            app.SettingsFile = null;
+            if (File.Exists(tempSettings)) File.Delete(tempSettings);
+        }
+    }
+
     [STAThread]
     static int Main()
     {
@@ -1015,6 +1196,7 @@ class WindowTests
                 TestSingleInstanceMutex();
                 TestDelayInputSanitization(app);
                 await TestMatchStatus(app,demo);
+                await TestWishlistUiAndFlow(app,demo);
                 TestSmartTopmost(app,demo);
                 await TestWindowPositionMemory();
                 app.engine.Error=-3;
