@@ -227,8 +227,11 @@ namespace HexSwap
                 nextSummary = DateTime.UtcNow.AddHours(1);
                 if (!Merge(entries)) return;
                 Updated(0);
-                var json = new JavaScriptSerializer().Serialize(names.Values.ToArray());
-                await Task.Run(() => Save("heroes.json", System.Text.Encoding.UTF8.GetBytes(json)));
+                var snapshot = names.Values.ToArray();
+                await Task.Run(() => {
+                    var json = new JavaScriptSerializer().Serialize(snapshot);
+                    Save("heroes.json", System.Text.Encoding.UTF8.GetBytes(json));
+                });
             }
             catch (Exception) { /* Keep the previous catalog and retry later. */ }
         }
@@ -239,7 +242,9 @@ namespace HexSwap
             {
                 var bytes = await assets.Icon(id);
                 if (token != generation) return;
-                var image = Decode(bytes);
+                // Decode & freeze PNG off the WPF UI dispatcher so icon refreshes do not stall swap sends.
+                var image = await Task.Run(() => Decode(bytes));
+                if (token != generation) return;
                 images[id] = image;
                 nextFetch[id] = DateTime.MaxValue;
                 Updated(id);

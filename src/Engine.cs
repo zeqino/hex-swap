@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -258,6 +259,77 @@ namespace HexSwap
 
     internal enum ReturnStatus { Idle, Waiting, Sending, AwaitingResults, Requested, Failed }
 
+    // Reference-counted 1ms Windows multimedia timer resolution scope for reservation waits.
+    // On Windows 10 2004+ / Windows 11, timeBeginPeriod(1) is process-local, so Task.Delay
+    // otherwise falls back to the ~15.6ms system clock tick.
+    internal sealed class HighResolutionTimerScope : IDisposable
+    {
+        const uint PeriodMs = 1;
+        static readonly object gate = new object();
+        static int activeCount;
+        static bool periodAcquired;
+
+        internal static Func<uint, uint> BeginPeriod = DefaultBeginPeriod;
+        internal static Func<uint, uint> EndPeriod = DefaultEndPeriod;
+        internal static int ActiveCount { get { lock (gate) return activeCount; } }
+
+        [DllImport("winmm.dll", ExactSpelling = true)]
+        static extern uint timeBeginPeriod(uint uPeriod);
+
+        [DllImport("winmm.dll", ExactSpelling = true)]
+        static extern uint timeEndPeriod(uint uPeriod);
+
+        static uint DefaultBeginPeriod(uint period)
+        {
+            try { return timeBeginPeriod(period); }
+            catch (DllNotFoundException) { return 1; }
+            catch (EntryPointNotFoundException) { return 1; }
+        }
+
+        static uint DefaultEndPeriod(uint period)
+        {
+            try { return timeEndPeriod(period); }
+            catch (DllNotFoundException) { return 1; }
+            catch (EntryPointNotFoundException) { return 1; }
+        }
+
+        bool disposed;
+
+        HighResolutionTimerScope() { }
+
+        public static IDisposable Acquire()
+        {
+            lock (gate)
+            {
+                if (activeCount == 0)
+                {
+                    uint result;
+                    try { result = BeginPeriod(PeriodMs); }
+                    catch (Exception) { result = 1; }
+                    periodAcquired = (result == 0);
+                }
+                activeCount++;
+            }
+            return new HighResolutionTimerScope();
+        }
+
+        public void Dispose()
+        {
+            lock (gate)
+            {
+                if (disposed) return;
+                disposed = true;
+                if (activeCount > 0) activeCount--;
+                if (activeCount == 0 && periodAcquired)
+                {
+                    periodAcquired = false;
+                    try { EndPeriod(PeriodMs); }
+                    catch (Exception) { }
+                }
+            }
+        }
+    }
+
     // UI operations and continuations run on the dispatcher. Only discovery and I/O leave it.
     internal sealed class Engine : IDisposable
     {
@@ -286,10 +358,15 @@ namespace HexSwap
         readonly Dictionary<int, long> benchEntryRetryAfterMs = new Dictionary<int, long>();
         readonly Dictionary<int, int> heroMatchFailures = new Dictionary<int, int>();
 
+        readonly Func<long> defaultNowMs;
+        readonly Func<int, CancellationToken, Task> defaultDelayAsync;
+
         internal Func<long> NowMs;
         internal Func<int, CancellationToken, Task> DelayAsync;
         internal Func<int, int, int> NextRandom;
+        internal Func<IDisposable> AcquireReservationTimer = HighResolutionTimerScope.Acquire;
         internal int WsRetryMs = 15000;
+        internal int ChampSelectWsRetryMs = 2000;
 
         IClient client;
         int lobbyCheck;
@@ -301,8 +378,8 @@ namespace HexSwap
         public IHeroAssets Assets { get { return client as IHeroAssets; } }
         bool stopped, runActive, stopCtsDisposed, accepted, sendingAccept, initialPicksComplete, hasSwapped;
         bool wishlistPausedForMatch, evaluatingWishlist, wishlistEvalQueued;
-        int revision, selectRevision, swapSelectSeq, attempts, reservationSeq, nextBenchEntryId;
-        long retryAfterMs, lastSwapAtMs, nextWsAttemptMs = long.MinValue;
+        int revision, selectRevision, swapSelectSeq, attempts, reservationSeq, nextBenchEntryId, changedCount;
+        long retryAfterMs, lastSwapAtMs, lastWsFailureMs = long.MinValue;
         CancellationTokenSource reservationCts, acceptCts, returnCts;
         long gameId;
         long? lastReturnGameId;
@@ -335,6 +412,7 @@ namespace HexSwap
         public string Phase = "";
         volatile bool usingEvents;
         public bool UsingEvents { get { return usingEvents; } }
+        public bool PollingFallback { get; private set; }
         public Action Changed = delegate {};
         public Action<string, bool> Log = delegate {};
         public Func<int, string> Name = id => "#" + id;
@@ -350,9 +428,48 @@ namespace HexSwap
             this.discover = discover;
             this.settings = settings;
             stopToken = stopCts.Token;
-            NowMs = () => clock.ElapsedMilliseconds;
-            DelayAsync = (ms, ct) => Task.Delay(ms, ct);
+            defaultNowMs = () => clock.ElapsedMilliseconds;
+            defaultDelayAsync = Task.Delay;
+            NowMs = defaultNowMs;
+            DelayAsync = defaultDelayAsync;
             NextRandom = (min, max) => { lock (random) { return random.Next(min, max + 1); } };
+        }
+
+        void NotifyChanged()
+        {
+            changedCount++;
+            Changed();
+        }
+
+        bool UsingSystemTimer()
+        {
+            return DelayAsync == defaultDelayAsync && ReferenceEquals(NowMs, defaultNowMs);
+        }
+
+        async Task WaitReservationDelay(int waitMs, CancellationToken token)
+        {
+            if (!UsingSystemTimer())
+            {
+                await DelayAsync(waitMs, token);
+                return;
+            }
+            if (waitMs <= 0) return;
+            using (AcquireReservationTimer != null ? AcquireReservationTimer() : null)
+            {
+                await DelayAsync(waitMs, token);
+            }
+        }
+
+        internal int WsRetryIntervalMs()
+        {
+            return Phase == "ChampSelect" ? Math.Min(WsRetryMs, ChampSelectWsRetryMs) : WsRetryMs;
+        }
+
+        internal void SetPollingFallback(bool active)
+        {
+            if (PollingFallback == active) return;
+            PollingFallback = active;
+            if (!stopped) StatusChanged();
         }
 
         public long CooldownRemainingMs(int id)
@@ -389,16 +506,18 @@ namespace HexSwap
             benchEntryRetryAfterMs.Clear();
             heroMatchFailures.Clear();
             if (wasPaused) Log("已恢复本局心愿单自动预约", false);
+            int before = changedCount;
             EvaluateWishlist();
-            Changed();
+            if (changedCount == before) NotifyChanged();
         }
 
         public void UpdateWishlist()
         {
             if (stopped) return;
             settings.Normalize();
+            int before = changedCount;
             EvaluateWishlist();
-            Changed();
+            if (changedCount == before) NotifyChanged();
         }
 
         void ResetWishlistMatchState()
@@ -439,7 +558,7 @@ namespace HexSwap
                 cts.Dispose();
             }
             if (!stopped && !String.IsNullOrEmpty(message)) Log(message, error);
-            if (!stopped && notify) Changed();
+            if (!stopped && notify) NotifyChanged();
         }
 
         void CancelAcceptWait(bool reset=false)
@@ -877,8 +996,16 @@ namespace HexSwap
                 }
 
                 if (Phase != "ReadyCheck") ResetReadyCheck();
-                Changed();
-                if (Phase == "ChampSelect" && Supported) EvaluateWishlist();
+                if (Phase == "ChampSelect" && Supported)
+                {
+                    int before = changedCount;
+                    EvaluateWishlist();
+                    if (changedCount == before) NotifyChanged();
+                }
+                else
+                {
+                    NotifyChanged();
+                }
                 if (Phase == "ReadyCheck")
                 {
                     var _ = AcceptFromEvent(Queue, null);
@@ -904,7 +1031,7 @@ namespace HexSwap
                 {
                     pendingSelect = null;
                     SetRoster(null);
-                    Changed();
+                    NotifyChanged();
                     return;
                 }
                 if (Phase == "ChampSelect" && Supported)
@@ -912,8 +1039,9 @@ namespace HexSwap
                     Error = 0;
                     pendingSelect = null;
                     SetRoster(ev.Select);
-                    Changed();
+                    int before = changedCount;
                     EvaluateWishlist();
+                    if (changedCount == before) NotifyChanged();
                 }
                 else if (Phase != "ChampSelect")
                 {
@@ -949,7 +1077,8 @@ namespace HexSwap
                 var next = await Task.Run(discover);
                 if (stopped) { next.Dispose(); return false; }
                 client = next;
-                nextWsAttemptMs = long.MinValue;
+                lastWsFailureMs = long.MinValue;
+                SetPollingFallback(false);
                 return true;
             }
             catch (Exception ex)
@@ -963,7 +1092,8 @@ namespace HexSwap
                 pendingSelect = null;
                 SetRoster(null);
                 ResetReadyCheck();
-                Changed();
+                SetPollingFallback(false);
+                NotifyChanged();
                 return false;
             }
         }
@@ -1011,8 +1141,16 @@ namespace HexSwap
                 SetFlow(flow);
                 pendingSelect = null;
                 SetRoster(select);
-                Changed();
-                if (phase == "ChampSelect" && Supported) EvaluateWishlist();
+                if (phase == "ChampSelect" && Supported)
+                {
+                    int before = changedCount;
+                    EvaluateWishlist();
+                    if (changedCount == before) NotifyChanged();
+                }
+                else
+                {
+                    NotifyChanged();
+                }
                 if (phase == "ReadyCheck")
                 {
                     if (awaitActions) await MaybeAccept(queue, null);
@@ -1039,7 +1177,8 @@ namespace HexSwap
                 SetRoster(null);
                 ResetReadyCheck();
                 if (client != null) { client.Dispose(); client = null; }
-                Changed();
+                SetPollingFallback(false);
+                NotifyChanged();
             }
         }
 
@@ -1216,7 +1355,8 @@ namespace HexSwap
                         ? " · " + plan
                         : " · 等待换人间隔";
                 Log((switchPrefix ?? "") + "心愿 #" + rank + " 自动预约" + Name(id) + reasonText, false);
-                Changed();
+                NotifyChanged();
+                bool proceedingToSwap = false;
                 try
                 {
                     if (waiting != null)
@@ -1240,7 +1380,15 @@ namespace HexSwap
                         if (throttleAt > targetAt) targetAt = throttleAt;
                     }
                     long waitMs = Math.Max(0, targetAt - now);
-                    await DelayAsync((int)Math.Min(waitMs, Int32.MaxValue), cts.Token);
+                    await WaitReservationDelay((int)Math.Min(waitMs, Int32.MaxValue), cts.Token);
+                    if (!stopped && seq == reservationSeq &&
+                        settings.AutoWishlist && !wishlistPausedForMatch &&
+                        settings.IsHigherWishlistPriority(id, Current))
+                    {
+                        int latestRank = settings.WishlistRank(id);
+                        if (latestRank > 0) rank = latestRank;
+                        proceedingToSwap = true;
+                    }
                 }
                 catch (OperationCanceledException)
                 {
@@ -1256,20 +1404,16 @@ namespace HexSwap
                         ReservedDelayMs = null;
                         if (reservationCts == cts) reservationCts = null;
                         cts.Dispose();
-                        if (!stopped) Changed();
+                        if (!stopped && !proceedingToSwap) NotifyChanged();
                     }
                 }
-                if (stopped || seq != reservationSeq) return false;
-                if (!settings.AutoWishlist || wishlistPausedForMatch) return false;
-                if (!settings.IsHigherWishlistPriority(id, Current)) return false;
-                int latestRank = settings.WishlistRank(id);
-                if (latestRank > 0) rank = latestRank;
+                if (!proceedingToSwap) return false;
             }
             else if (!String.IsNullOrEmpty(switchPrefix))
             {
                 Log(switchPrefix + "心愿 #" + rank + " 立即换为" + Name(id), false);
             }
-            return await ExecuteSwap(id, readyAt, rank);
+            return await ExecuteSwap(id, readyAt, rank, needWait);
         }
 
         public async Task<bool> Swap(int id)
@@ -1303,7 +1447,8 @@ namespace HexSwap
                 var waiting = waitForPicks ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
                 waitingReservation = waiting;
                 Log("已预约换为" + Name(id) + (waitForPicks ? "，等待初选阶段结束" : " · " + plan), false);
-                Changed();
+                NotifyChanged();
+                bool proceedingToSwap = false;
                 try
                 {
                     if (waiting != null)
@@ -1324,7 +1469,9 @@ namespace HexSwap
                         if (throttleAt > targetAt) targetAt = throttleAt;
                     }
                     long waitMs = Math.Max(0, targetAt - now);
-                    await DelayAsync((int)Math.Min(waitMs, Int32.MaxValue), cts.Token);
+                    await WaitReservationDelay((int)Math.Min(waitMs, Int32.MaxValue), cts.Token);
+                    if (!stopped && seq == reservationSeq)
+                        proceedingToSwap = true;
                 }
                 catch (OperationCanceledException)
                 {
@@ -1340,11 +1487,11 @@ namespace HexSwap
                         ReservedDelayMs = null;
                         if (reservationCts == cts) reservationCts = null;
                         cts.Dispose();
-                        if (!stopped) Changed();
+                        if (!stopped && !proceedingToSwap) NotifyChanged();
                     }
                 }
-                if (stopped || seq != reservationSeq) return false;
-                return await ExecuteSwap(id, readyAt, 0);
+                if (!proceedingToSwap) return false;
+                return await ExecuteSwap(id, readyAt, 0, true);
             }
             if (SwapWaitMs > 0)
             {
@@ -1352,10 +1499,10 @@ namespace HexSwap
                 return false;
             }
             PauseWishlistOnManualAction();
-            return await ExecuteSwap(id, readyAt, 0);
+            return await ExecuteSwap(id, readyAt, 0, false);
         }
 
-        async Task<bool> ExecuteSwap(int id, long? readyAt, int wishlistRank)
+        async Task<bool> ExecuteSwap(int id, long? readyAt, int wishlistRank, bool reservationCleared = false)
         {
             string sourcePrefix = wishlistRank > 0 ? "心愿 #" + wishlistRank + " " : "";
             if (stopped) return false;
@@ -1363,12 +1510,14 @@ namespace HexSwap
                 Phase != "ChampSelect" || Current <= 0 || !Bench.Contains(id))
             {
                 Log(sourcePrefix + "未发送 · 选人状态已变化 · " + Name(id), true);
+                if (reservationCleared && !stopped) NotifyChanged();
                 return false;
             }
 
             if (SwapWaitMs > 0)
             {
                 Log(sourcePrefix + "未发送 · 操作过快 · " + Name(id), true);
+                if (reservationCleared && !stopped) NotifyChanged();
                 return false;
             }
             // A rejected click must not discard a valid pending reservation.
@@ -1382,7 +1531,6 @@ namespace HexSwap
             swapSelectReceived = false;
             swapSelectSnapshot = null;
             Pending = id;
-            Changed();
             long sentAt = NowMs();
             bool confirming = false;
             bool swapFailed = false;
@@ -1391,7 +1539,10 @@ namespace HexSwap
             {
                 try
                 {
-                    await connection.Swap(id);
+                    // Dispatch the HTTP POST before refreshing WPF UI so Render() never blocks the send path.
+                    var swapTask = connection.Swap(id);
+                    NotifyChanged();
+                    await swapTask;
                 }
                 finally
                 {
@@ -1455,15 +1606,21 @@ namespace HexSwap
                         if (deferred == null) SetRoster(null);
                         else if (Phase == "ChampSelect" && Supported) SetRoster(deferred);
                     }
-                    Changed();
                     if (!applyDeferred && swapFailed && connection == client &&
                         Phase == "ChampSelect" && Supported)
                     {
+                        NotifyChanged();
                         var _ = RefreshSelectAfterSwap(connection, selectRevision);
                     }
                     else if (Phase == "ChampSelect" && Supported)
                     {
+                        int before = changedCount;
                         EvaluateWishlist();
+                        if (changedCount == before) NotifyChanged();
+                    }
+                    else
+                    {
+                        NotifyChanged();
                     }
                 }
             }
@@ -1480,7 +1637,9 @@ namespace HexSwap
                     Phase != "ChampSelect" || !Supported)
                     return;
                 SetRoster(session);
-                Changed();
+                int before = changedCount;
+                EvaluateWishlist();
+                if (changedCount == before) NotifyChanged();
             }
             catch (Exception) { }
             finally
@@ -1522,7 +1681,9 @@ namespace HexSwap
                     }
 
                     var eventClient = client as IEventClient;
-                    if (eventClient != null && NowMs() >= nextWsAttemptMs)
+                    bool canTryWs = eventClient != null &&
+                        (lastWsFailureMs == long.MinValue || NowMs() - lastWsFailureMs >= WsRetryIntervalMs());
+                    if (canTryWs)
                     {
                         IClientEventStream stream = null;
                         try
@@ -1534,13 +1695,15 @@ namespace HexSwap
                             if (stream != null) stream.Dispose();
                             if (stopped) break;
                             stream = null;
-                            nextWsAttemptMs = NowMs() + WsRetryMs;
+                            lastWsFailureMs = NowMs();
+                            SetPollingFallback(true);
                         }
                         catch (Exception)
                         {
                             if (stream != null) stream.Dispose();
                             stream = null;
-                            nextWsAttemptMs = NowMs() + WsRetryMs;
+                            lastWsFailureMs = NowMs();
+                            SetPollingFallback(true);
                         }
 
                         if (stopped)
@@ -1551,6 +1714,8 @@ namespace HexSwap
 
                         if (stream != null)
                         {
+                            lastWsFailureMs = long.MinValue;
+                            SetPollingFallback(false);
                             try
                             {
                                 // Pull initial snapshot via HTTP once subscribed without blocking WS consumption,
@@ -1591,12 +1756,14 @@ namespace HexSwap
                             }
 
                             if (stopped) break;
-                            nextWsAttemptMs = NowMs() + WsRetryMs;
+                            lastWsFailureMs = NowMs();
                             if (client == null)
                             {
+                                SetPollingFallback(false);
                                 await SafeDelay(4000, stopToken);
                                 continue;
                             }
+                            SetPollingFallback(true);
                             await Poll();
                             if (stopped) break;
                             await SafeDelay(PollIntervalMs(), stopToken);

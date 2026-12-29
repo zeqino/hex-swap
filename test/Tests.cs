@@ -19,6 +19,7 @@ class Tests : Demo
     bool unavailable, failAccept, failAccept500, failSwap;
     Func<int, int> swapErrorForHero;
     Action onCheck;
+    Action<int> onSwapStart;
     TaskCompletionSource<bool> pending;
 
     public override Task PlayAgain()
@@ -45,6 +46,7 @@ class Tests : Demo
     public override async Task Swap(int id)
     {
         swaps++;
+        if (onSwapStart != null) onSwapStart(id);
         if (pending != null) await pending.Task;
         if (swapErrorForHero != null)
         {
@@ -2204,6 +2206,357 @@ class Tests : Demo
         }
     }
 
+    sealed class SyncThrowSwapClient : Demo
+    {
+        public override Task Swap(int id)
+        {
+            throw new ClientError(503);
+        }
+    }
+
+    sealed class ActionDisposable : IDisposable
+    {
+        Action onDispose;
+        public ActionDisposable(Action onDispose) { this.onDispose = onDispose; }
+        public void Dispose()
+        {
+            var act = Interlocked.Exchange(ref onDispose, null);
+            if (act != null) act();
+        }
+    }
+
+    static async Task TestSwapDispatchBeforeUiRefresh()
+    {
+        // 1. Manual reservation expiry dispatches HTTP Swap BEFORE any UI Changed() (no double render)
+        var client = new Tests { Heroes = new[] { 103, 81 } };
+        client.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        var prefs = new Options { AutoAccept = false, DelaySwap = true, DelayMinMs = 30, DelayMaxMs = 30 };
+        long now = 1000;
+        var delayGate = new TaskCompletionSource<bool>();
+        var trace = new List<string>();
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.NowMs = () => now;
+            app.DelayAsync = async (ms, ct) => {
+                using (ct.Register(() => delayGate.TrySetCanceled()))
+                    await delayGate.Task;
+                now += ms;
+            };
+            await app.Poll();
+
+            client.pending = new TaskCompletionSource<bool>();
+            var swap = app.Swap(81);
+            Assert(app.Reserved == 81 && client.swaps == 0, "manual reservation armed before trace");
+
+            app.Changed = () => trace.Add("changed:res=" + app.Reserved + ":pen=" + app.Pending);
+            client.onSwapStart = id => trace.Add("swap:" + id + ":res=" + app.Reserved + ":pen=" + app.Pending);
+
+            delayGate.SetResult(true);
+            for (int i = 0; i < 40 && trace.Count < 2; i++) await Task.Delay(5);
+            Assert(trace.Count == 2 &&
+                trace[0] == "swap:81:res=0:pen=81" &&
+                trace[1] == "changed:res=0:pen=81",
+                "manual reservation dispatches Swap before single UI refresh: " + String.Join(" -> ", trace));
+
+            client.pending.SetResult(true);
+            Assert(await swap && app.Current == 81 && app.Pending == 0 && trace.Last() == "changed:res=0:pen=0",
+                "manual reservation completes and notifies UI cleanly after confirmation");
+        }
+
+        // 2. Wishlist reservation expiry dispatches Swap before single UI refresh
+        client = new Tests { Heroes = new[] { 103, 81 } };
+        client.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        prefs = new Options { AutoAccept = false, DelaySwap = true, DelayMinMs = 20, DelayMaxMs = 20, Wishlist = new[] { 81 }, AutoWishlist = true };
+        now = 2000;
+        delayGate = new TaskCompletionSource<bool>();
+        trace.Clear();
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.NowMs = () => now;
+            app.DelayAsync = async (ms, ct) => {
+                using (ct.Register(() => delayGate.TrySetCanceled()))
+                    await delayGate.Task;
+                now += ms;
+            };
+            await app.Poll();
+            Assert(app.Reserved == 81 && app.ReservedByWishlist && client.swaps == 0, "wishlist reservation armed");
+
+            client.pending = new TaskCompletionSource<bool>();
+            app.Changed = () => trace.Add("changed:res=" + app.Reserved + ":pen=" + app.Pending);
+            client.onSwapStart = id => trace.Add("swap:" + id + ":res=" + app.Reserved + ":pen=" + app.Pending);
+
+            delayGate.SetResult(true);
+            for (int i = 0; i < 40 && trace.Count < 2; i++) await Task.Delay(5);
+            Assert(trace.Count == 2 &&
+                trace[0] == "swap:81:res=0:pen=81" &&
+                trace[1] == "changed:res=0:pen=81",
+                "wishlist reservation dispatches Swap before single UI refresh: " + String.Join(" -> ", trace));
+
+            client.pending.SetResult(true);
+            for (int i = 0; i < 40 && app.Current != 81; i++) await Task.Delay(5);
+            Assert(app.Current == 81 && app.Pending == 0, "wishlist reservation completed");
+        }
+
+        // 3. Immediate ready wishlist hero on Select event dispatches Swap before HandleEvent UI refresh
+        client = new Tests { Heroes = new[] { 103, 222 } };
+        client.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        prefs = new Options { AutoAccept = false, DelaySwap = true, DelayMinMs = 20, DelayMaxMs = 20, Wishlist = new[] { 103, 222 }, AutoWishlist = false };
+        now = 3000;
+        trace.Clear();
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.NowMs = () => now;
+            app.DelayAsync = (ms, ct) => { now += ms; return Task.FromResult(0); };
+            await app.Poll();
+            now += 5000; // 222 is now ready (0ms cooldown)
+            prefs.Wishlist = new[] { 222 };
+            prefs.AutoWishlist = true;
+            client.pending = new TaskCompletionSource<bool>();
+            app.Changed = () => trace.Add("changed:pen=" + app.Pending);
+            client.onSwapStart = id => trace.Add("swap:" + id + ":pen=" + app.Pending);
+
+            app.HandleEvent(new ClientEvent {
+                Kind = EventKind.Select,
+                Select = await client.Select()
+            });
+            Assert(trace.Count == 2 && trace[0] == "swap:222:pen=222" && trace[1] == "changed:pen=222",
+                "ready wishlist hero on Select event dispatches Swap before UI render: " + String.Join(" -> ", trace));
+            client.pending.SetResult(true);
+            for (int i = 0; i < 40 && app.Current != 222; i++) await Task.Delay(5);
+            Assert(app.Current == 222 && app.Pending == 0, "immediate wishlist swap completed");
+        }
+
+        // 4. Wishlist reservation aborted at wake-up (AutoWishlist turned off) still notifies UI to clear badge
+        client = new Tests { Heroes = new[] { 103, 81 } };
+        client.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        prefs = new Options { AutoAccept = false, DelaySwap = true, DelayMinMs = 20, DelayMaxMs = 20, Wishlist = new[] { 81 }, AutoWishlist = true };
+        now = 4000;
+        delayGate = new TaskCompletionSource<bool>();
+        int changedAfterDisable = 0;
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.NowMs = () => now;
+            app.DelayAsync = async (ms, ct) => {
+                using (ct.Register(() => delayGate.TrySetCanceled()))
+                    await delayGate.Task;
+                now += ms;
+            };
+            await app.Poll();
+            Assert(app.Reserved == 81 && app.ReservedByWishlist, "wishlist reserved before disable");
+            app.Changed = () => changedAfterDisable++;
+            prefs.AutoWishlist = false;
+            delayGate.SetResult(true);
+            for (int i = 0; i < 40 && app.Reserved != 0; i++) await Task.Delay(5);
+            Assert(app.Reserved == 0 && client.swaps == 0 && changedAfterDisable == 1,
+                "aborted wishlist wake-up still triggers single UI refresh");
+        }
+
+        // 5. Synchronous throw from connection.Swap(id) preserves Pending=0, throttle, error log, and Changed()
+        var syncThrow = new SyncThrowSwapClient { Heroes = new[] { 103, 81 } };
+        syncThrow.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        prefs = new Options { AutoAccept = false, DelaySwap = false };
+        now = 5000;
+        int syncThrowChanged = 0;
+        var syncErrors = new List<string>();
+        using (var app = new Engine(() => syncThrow, prefs))
+        {
+            app.NowMs = () => now;
+            app.Log = (msg, err) => { if (err) syncErrors.Add(msg); };
+            await app.Poll();
+            app.Changed = () => syncThrowChanged++;
+            Assert(!await app.Swap(81) && app.Pending == 0 && app.SwapWaitMs == 1000 &&
+                syncThrowChanged >= 1 && syncErrors.Any(m => m.Contains("HTTP 503")),
+                "synchronous throw from connection.Swap resets Pending, enforces throttle and notifies UI");
+        }
+    }
+
+    static async Task TestHighResolutionTimerScopeAndInjection()
+    {
+        // 1. Reference counting, double-dispose idempotency, and failure fallback on HighResolutionTimerScope
+        var origBegin = HighResolutionTimerScope.BeginPeriod;
+        var origEnd = HighResolutionTimerScope.EndPeriod;
+        try
+        {
+            int beginCalls = 0, endCalls = 0;
+            uint lastBegin = 0, lastEnd = 0;
+            HighResolutionTimerScope.BeginPeriod = p => { beginCalls++; lastBegin = p; return 0; };
+            HighResolutionTimerScope.EndPeriod = p => { endCalls++; lastEnd = p; return 0; };
+
+            var s1 = HighResolutionTimerScope.Acquire();
+            Assert(beginCalls == 1 && lastBegin == 1 && endCalls == 0 && HighResolutionTimerScope.ActiveCount == 1,
+                "first Acquire invokes timeBeginPeriod(1)");
+            var s2 = HighResolutionTimerScope.Acquire();
+            Assert(beginCalls == 1 && endCalls == 0 && HighResolutionTimerScope.ActiveCount == 2,
+                "nested Acquire increments refcount without duplicate timeBeginPeriod");
+            s1.Dispose();
+            s1.Dispose(); // idempotent double-dispose
+            Assert(endCalls == 0 && HighResolutionTimerScope.ActiveCount == 1,
+                "disposing one nested scope (even twice) keeps period active");
+            s2.Dispose();
+            Assert(endCalls == 1 && lastEnd == 1 && HighResolutionTimerScope.ActiveCount == 0,
+                "disposing final scope invokes timeEndPeriod(1) once");
+
+            // Non-zero return / missing DLL degrades cleanly without calling EndPeriod
+            beginCalls = endCalls = 0;
+            HighResolutionTimerScope.BeginPeriod = p => { beginCalls++; return 97; };
+            using (HighResolutionTimerScope.Acquire())
+            {
+                Assert(beginCalls == 1 && HighResolutionTimerScope.ActiveCount == 1,
+                    "failed timeBeginPeriod falls back without throwing");
+            }
+            Assert(endCalls == 0 && HighResolutionTimerScope.ActiveCount == 0,
+                "failed timeBeginPeriod does not call timeEndPeriod on dispose");
+
+            beginCalls = endCalls = 0;
+            HighResolutionTimerScope.BeginPeriod = p => { beginCalls++; throw new DllNotFoundException("winmm"); };
+            using (HighResolutionTimerScope.Acquire())
+            {
+                Assert(beginCalls == 1 && HighResolutionTimerScope.ActiveCount == 1,
+                    "DllNotFoundException falls back safely");
+            }
+            Assert(endCalls == 0 && HighResolutionTimerScope.ActiveCount == 0,
+                "DllNotFoundException never calls timeEndPeriod");
+        }
+        finally
+        {
+            HighResolutionTimerScope.BeginPeriod = origBegin;
+            HighResolutionTimerScope.EndPeriod = origEnd;
+        }
+
+        // Real winmm.dll smoke check
+        using (HighResolutionTimerScope.Acquire())
+        {
+            Assert(HighResolutionTimerScope.ActiveCount == 1, "real HighResolutionTimerScope acquires cleanly");
+        }
+        Assert(HighResolutionTimerScope.ActiveCount == 0, "real HighResolutionTimerScope releases cleanly");
+
+        // 2. Engine with injected fake clock/DelayAsync does NOT acquire system timer scope
+        var client = new Tests { Heroes = new[] { 103, 81 } };
+        client.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        var prefs = new Options { AutoAccept = false, DelaySwap = true, DelayMinMs = 20, DelayMaxMs = 20 };
+        long now = 1000;
+        int acquired = 0, disposed = 0;
+        Func<IDisposable> fakeTimerFactory = () => {
+            acquired++;
+            return new ActionDisposable(() => disposed++);
+        };
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.NowMs = () => now;
+            app.DelayAsync = (ms, ct) => { now += ms; return Task.FromResult(0); };
+            app.AcquireReservationTimer = fakeTimerFactory;
+            await app.Poll();
+            Assert(await app.Swap(81) && acquired == 0 && disposed == 0,
+                "injected DelayAsync/NowMs skips real HighResolutionTimerScope");
+        }
+
+        // 3. Engine with real default clock/DelayAsync acquires and releases scope even on cancellation (manual & wishlist)
+        client = new Tests { Heroes = new[] { 103, 81 } };
+        client.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.AcquireReservationTimer = fakeTimerFactory;
+            await app.Poll();
+            var manualRes = app.Swap(81);
+            Assert(app.Reserved == 81 && acquired == 1 && disposed == 0,
+                "real-clock manual reservation acquires high-res timer scope");
+            app.CancelReservation();
+            Assert(!await manualRes && acquired == 1 && disposed == 1,
+                "cancelling manual reservation disposes high-res timer scope");
+
+            // Wishlist reservation with real clock also pairs acquire & dispose cleanly on cancel
+            prefs.Wishlist = new[] { 81 };
+            prefs.AutoWishlist = true;
+            app.ResumeWishlistForMatch();
+            Assert(app.Reserved == 81 && app.ReservedByWishlist && acquired == 2 && disposed == 1,
+                "real-clock wishlist reservation acquires high-res timer scope");
+            app.CancelReservation();
+            for (int i = 0; i < 40 && disposed < 2; i++) await Task.Delay(5);
+            Assert(acquired == 2 && disposed == 2,
+                "cancelling wishlist reservation disposes high-res timer scope");
+        }
+    }
+
+    static async Task TestChampSelectFastWsReconnectAndPollingFallback()
+    {
+        var evClient = new EventDemoClient();
+        evClient.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        var prefs = new Options { AutoAccept = false };
+        long fakeNow = 10000;
+        var pollDelays = new List<int>();
+        TaskCompletionSource<bool> activeDelayGate = null;
+
+        using (var app = new Engine(() => evClient, prefs))
+        {
+            app.NowMs = () => fakeNow;
+            app.WsRetryMs = 15000;
+            app.ChampSelectWsRetryMs = 2000;
+            app.DelayAsync = async (ms, ct) => {
+                pollDelays.Add(ms);
+                var gate = new TaskCompletionSource<bool>();
+                activeDelayGate = gate;
+                using (ct.Register(() => gate.TrySetCanceled()))
+                    await gate.Task;
+                fakeNow += ms;
+            };
+
+            var runTask = app.Run();
+            for (int i = 0; i < 40 && !app.UsingEvents; i++) await Task.Delay(10);
+            Assert(app.UsingEvents && !app.PollingFallback && evClient.OpenCalls == 1,
+                "ChampSelect starts on WebSocket without polling fallback");
+
+            // Drop WS in ChampSelect -> PollingFallback=true, polls every 1000ms, retries WS at 2000ms (not 15000ms)
+            evClient.FailOpen = true;
+            evClient.Stream.Fail(new IOException("WS dropped in ChampSelect"));
+            for (int i = 0; i < 40 && pollDelays.Count < 1; i++) await Task.Delay(10);
+            Assert(!app.UsingEvents && app.PollingFallback && pollDelays[0] == 1000 && evClient.OpenCalls == 1,
+                "ChampSelect WS drop enters PollingFallback with 1000ms poll interval");
+
+            // 1st poll delay (+1000ms -> elapsed 1000ms < 2000ms): stays in polling fallback without calling OpenEvents yet
+            activeDelayGate.TrySetResult(true);
+            for (int i = 0; i < 40 && pollDelays.Count < 2; i++) await Task.Delay(10);
+            Assert(app.PollingFallback && evClient.OpenCalls == 1 && pollDelays[1] == 1000,
+                "1000ms after ChampSelect WS drop still waits before retry");
+
+            // 2nd poll delay (+1000ms -> elapsed 2000ms >= ChampSelectWsRetryMs): reconnects WS and clears PollingFallback
+            evClient.FailOpen = false;
+            activeDelayGate.TrySetResult(true);
+            for (int i = 0; i < 40 && !app.UsingEvents; i++) await Task.Delay(10);
+            Assert(app.UsingEvents && !app.PollingFallback && evClient.OpenCalls == 2,
+                "ChampSelect reconnects WS after 2000ms backoff and clears PollingFallback");
+
+            // Drop WS in Lobby (15000ms backoff) -> entering ChampSelect accelerates reconnect immediately
+            evClient.Session = new Flow { phase = "Lobby", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+            evClient.Stream.Push(new ClientEvent { Kind = EventKind.Flow, Flow = evClient.Session });
+            for (int i = 0; i < 40 && app.Phase != "Lobby"; i++) await Task.Delay(10);
+            Assert(app.Phase == "Lobby" && app.WsRetryIntervalMs() == 15000,
+                "non-ChampSelect keeps gentler 15000ms WS retry interval");
+
+            pollDelays.Clear();
+            evClient.FailOpen = true;
+            evClient.Stream.Fail(new IOException("WS dropped in Lobby"));
+            for (int i = 0; i < 40 && pollDelays.Count < 1; i++) await Task.Delay(10);
+            Assert(app.PollingFallback && pollDelays[0] == 3000 && evClient.OpenCalls == 2,
+                "Lobby WS drop enters PollingFallback with 3000ms poll interval");
+
+            // Lobby advances 3000ms (< 15000ms) while client enters ChampSelect -> next cycle retries WS right away
+            evClient.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+            evClient.FailOpen = false;
+            activeDelayGate.TrySetResult(true);
+            for (int i = 0; i < 40 && pollDelays.Count < 2; i++) await Task.Delay(10);
+            Assert(app.Phase == "ChampSelect" && app.WsRetryIntervalMs() == 2000 && pollDelays[1] == 1000,
+                "entering ChampSelect via polling shrinks WS retry interval to 2000ms");
+
+            activeDelayGate.TrySetResult(true);
+            for (int i = 0; i < 40 && !app.UsingEvents; i++) await Task.Delay(10);
+            Assert(app.UsingEvents && !app.PollingFallback && evClient.OpenCalls == 3,
+                "entering ChampSelect accelerates WS reconnect without waiting full 15s Lobby backoff");
+
+            app.Dispose();
+            await runTask;
+        }
+    }
+
     async Task Run()
     {
         var prefs = new Options();
@@ -2350,6 +2703,9 @@ class Tests : Demo
         await TestWishlistAutoSwapAndUpgrading();
         await TestWishlistPurePrioritySwitchAndFallback();
         await TestWishlistManualOverridePauseAndAntiLoop();
+        await TestSwapDispatchBeforeUiRefresh();
+        await TestHighResolutionTimerScopeAndInjection();
+        await TestChampSelectFastWsReconnectAndPollingFallback();
     }
 
     static void Main(string[] args)

@@ -2,7 +2,7 @@
 
 国服《英雄联盟》大乱斗选人工具。在可置顶的小窗里查看候补英雄，冷却中可以预约，就绪后点击即可换人。支持海克斯大乱斗和普通大乱斗。
 
-**[下载最新版 HexSwap.exe](https://github.com/zeqino/hex-swap/releases/latest/download/HexSwap.exe)** · [v1.6.0 更新说明](https://github.com/zeqino/hex-swap/releases/tag/v1.6.0) · [SHA-256 校验文件](https://github.com/zeqino/hex-swap/releases/latest/download/SHA256SUMS.txt)
+**[下载最新版 HexSwap.exe](https://github.com/zeqino/hex-swap/releases/latest/download/HexSwap.exe)** · [v1.6.1 更新说明](https://github.com/zeqino/hex-swap/releases/tag/v1.6.1) · [SHA-256 校验文件](https://github.com/zeqino/hex-swap/releases/latest/download/SHA256SUMS.txt)
 
 Windows 免安装，下载后双击运行（支持多屏高分屏 `PerMonitorV2` 自适应）。若系统提示缺少 .NET Framework 4.8，可[下载微软运行时](https://dotnet.microsoft.com/zh-cn/download/dotnet-framework/net48)。
 
@@ -109,7 +109,7 @@ Windows 免安装，下载后双击运行（支持多屏高分屏 `PerMonitorV2`
 
 ## 本地构建与测试
 
-仓库无需安装 Visual Studio，直接使用 Windows 自带的 .NET Framework 4.x 编译器即可构建（当前版本 `v1.6.0`）：
+仓库无需安装 Visual Studio，直接使用 Windows 自带的 .NET Framework 4.x 编译器即可构建（当前版本 `v1.6.1`）：
 
 - **构建发布版**：运行 `.\build.ps1`，在 `dist\HexSwap.exe` 生成单文件可执行程序（嵌入图标与 `PerMonitorV2` 清单，开启 `/warn:4`）。
 - **运行完整测试**：运行 `.\build.ps1 -Test`，编译并执行单元测试与 WPF 窗口自动化测试。测试产物全部隔离输出至 `output\`，不会覆盖 `dist\HexSwap.exe`。
