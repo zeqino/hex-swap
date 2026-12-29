@@ -101,7 +101,7 @@ namespace HexSwap
             VersionBadge = new TextBlock
             {
                 Name = "HelpVersion",
-                Text = String.IsNullOrWhiteSpace(versionTag) ? "v1.8.0" : versionTag,
+                Text = String.IsNullOrWhiteSpace(versionTag) ? "v1.8.1" : versionTag,
                 FontFamily = MonoFont,
                 FontSize = 11,
                 Foreground = dim,
@@ -171,7 +171,7 @@ namespace HexSwap
             AddSection(contentStack, "智能置顶与自动操作", mint, new[]
             {
                 "未检测到客户端时，点击「启动英雄联盟」可通过本机 WeGame 启动国服；登录、验证、选区与更新请在 WeGame 内完成。",
-                "客户端空闲时可点击「创建海克斯房」建房（保留现有队伍，需手动开始匹配）。海克斯大乱斗与普通大乱斗共用「自动接受对局」（默认开启）与「自动返回房间」（默认关闭，结算页 3 秒后尝试回房，可能跳过点赞）。",
+                "客户端空闲时可点击「创建海克斯房」建房（保留现有队伍，需手动开始匹配）。点击标题栏右上角设置图标（⚙）或顶部状态回显，可开关「自动接受对局」（默认开启）与「自动返回房间」（默认关闭，结算页 3 秒后尝试回房，可能跳过点赞；倒计时期间可直接点击按钮或关闭开关取消），两者由海克斯大乱斗与普通大乱斗共用。",
                 "窗口拖拽后自动记住多屏坐标并防越界还原。标题栏图钉可切换置顶（默认开启）；进入对局后会自动取消置顶并沉底，对局结束后自动恢复。"
             }, dim);
 

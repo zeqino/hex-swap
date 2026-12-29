@@ -255,7 +255,7 @@
       "name": "使用说明",
       "kind": "button",
       "refersTo": "help-button",
-      "description": "操作记录右侧的文字按钮。",
+      "description": "收纳在标题栏右上角 ⚙ 设置浮层「应用」分组中，支持 F1 快捷键打开暗色说明子窗。",
       "html": "<div class=\"ds-surface\"><button class=\"ds-button\">使用说明</button></div>",
       "css": ".ds-surface{background:#101821;padding:8px;font:12px \"Microsoft YaHei UI\",sans-serif;display:inline-flex;align-items:center;color:#66EAD4}.ds-button{background:transparent;color:#A1B5C7;font:inherit;border:0;border-radius:5px;cursor:pointer;display:grid;place-items:center}.ds-button:hover,.ds-button:focus-visible{background:#2B4051}.ds-button:hover{color:white}.ds-button:active{background:#395668}.ds-surface{background:#121D28}.ds-button{padding:3px 6px}.ds-button:focus-visible{outline:1px solid #66EAD4;outline-offset:-1px}"
     },
@@ -263,9 +263,9 @@
       "name": "自动接受与返回房间",
       "kind": "input",
       "refersTo": "switch",
-      "description": "两种大乱斗共用这两个开关。首次使用时自动接受对局开启，自动返回房间关闭。",
+      "description": "两种大乱斗共用这两个开关，收纳于标题栏右上角 ⚙ 设置浮层「自动化」分组中；主界面顶部摘要区以低噪音状态回显展示当前已开启项，点击可直接打开设置浮层。首次使用时自动接受对局开启，自动返回房间关闭。",
       "html": "<div class=\"ds-settings\"><label class=\"ds-toggle\">自动接受对局<input type=\"checkbox\" checked></label><label class=\"ds-toggle\">自动返回房间<input type=\"checkbox\"></label></div>",
-      "css": ".ds-settings{font:12px \"Microsoft YaHei UI\",sans-serif;padding:8px;display:inline-flex;align-items:center;background:#101821;color:#EDF5FB;background:#16232F;font-size:13px;flex-direction:column;gap:6px}.ds-toggle{width:148px;height:29px}.ds-toggle{display:flex;align-items:center;justify-content:space-between;cursor:pointer}.ds-toggle:hover,.ds-toggle:focus-within{color:#66EAD4}.ds-toggle input{appearance:none;cursor:pointer;margin:0;background:#60778C;width:34px;height:18px;border-radius:9px}.ds-toggle:focus-within{outline:1px solid #66EAD4;outline-offset:2px;border-radius:4px}.ds-toggle input:checked{background:#66EAD4}.ds-toggle input:before{content:\"\";display:block;width:12px;height:12px;border-radius:50%;margin:3px;background:#FFFFFF}.ds-toggle input:checked:before{background:#10332E;transform:translateX(16px)}"
+      "css": ".ds-settings{font:12px \"Microsoft YaHei UI\",sans-serif;padding:8px;display:inline-flex;align-items:center;background:#101821;color:#EDF5FB;background:#16232F;font-size:13px;flex-direction:column;gap:6px}.ds-toggle{width:148px;height:28px}.ds-toggle{display:flex;align-items:center;justify-content:space-between;cursor:pointer}.ds-toggle:hover,.ds-toggle:focus-within{color:#66EAD4}.ds-toggle input{appearance:none;cursor:pointer;margin:0;background:#60778C;width:34px;height:18px;border-radius:9px}.ds-toggle:focus-within{outline:1px solid #66EAD4;outline-offset:2px;border-radius:4px}.ds-toggle input:checked{background:#66EAD4}.ds-toggle input:before{content:\"\";display:block;width:12px;height:12px;border-radius:50%;margin:3px;background:#FFFFFF}.ds-toggle input:checked:before{background:#10332E;transform:translateX(16px)}"
     },
     {
       "name": "延迟换人",

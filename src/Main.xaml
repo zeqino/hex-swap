@@ -128,6 +128,29 @@
    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
    <Setter Property="VerticalContentAlignment" Value="Center"/>
   </Style>
+  <Style x:Key="QuietStatusAction" TargetType="Button" BasedOn="{StaticResource Action}">
+   <Setter Property="Height" Value="24"/>
+   <Setter Property="Padding" Value="6,0,7,0"/>
+   <Setter Property="Foreground" Value="{StaticResource Dim}"/>
+   <Setter Property="HorizontalAlignment" Value="Left"/>
+   <Setter Property="HorizontalContentAlignment" Value="Left"/>
+   <Setter Property="VerticalContentAlignment" Value="Center"/>
+   <Setter Property="Template">
+    <Setter.Value>
+     <ControlTemplate TargetType="Button">
+      <Border x:Name="B" Background="{TemplateBinding Background}" CornerRadius="5" Padding="{TemplateBinding Padding}" BorderBrush="Transparent" BorderThickness="1">
+       <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+      </Border>
+      <ControlTemplate.Triggers>
+       <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Background" Value="{StaticResource PillHover}"/><Setter Property="Foreground" Value="{StaticResource Ink}"/></Trigger>
+       <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="B" Property="Background" Value="{StaticResource PillHover}"/><Setter TargetName="B" Property="BorderBrush" Value="{StaticResource Mint}"/><Setter Property="Foreground" Value="{StaticResource Ink}"/></Trigger>
+       <Trigger Property="IsPressed" Value="True"><Setter TargetName="B" Property="Background" Value="#2E475B"/></Trigger>
+       <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/><Setter Property="Cursor" Value="Arrow"/></Trigger>
+      </ControlTemplate.Triggers>
+     </ControlTemplate>
+    </Setter.Value>
+   </Setter>
+  </Style>
   <Style x:Key="PrimaryAction" TargetType="Button">
    <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
    <Setter Property="Cursor" Value="Hand"/>
@@ -276,7 +299,7 @@
   <Grid x:Name="Layout">
    <Grid.RowDefinitions>
     <RowDefinition x:Name="TitleRow" Height="46"/>
-    <RowDefinition x:Name="SummaryRow" Height="118"/>
+    <RowDefinition x:Name="SummaryRow" Height="100"/>
     <RowDefinition x:Name="BenchRow" Height="*"/>
     <RowDefinition x:Name="HistoryRow" Height="103"/>
    </Grid.RowDefinitions>
@@ -312,28 +335,33 @@
    </Grid>
    <Border Grid.Row="1" Background="{StaticResource SummaryBg}" BorderBrush="{StaticResource Divider}" BorderThickness="0,1">
     <Grid x:Name="Summary" Margin="20,0">
-     <Grid.ColumnDefinitions><ColumnDefinition Width="78"/><ColumnDefinition/><ColumnDefinition Width="170"/></Grid.ColumnDefinitions>
+     <Grid.ColumnDefinitions><ColumnDefinition Width="78"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
      <Grid Height="64" Width="64" HorizontalAlignment="Left">
       <Ellipse x:Name="Ring" Stroke="{StaticResource RingIdle}" StrokeThickness="1.5"/>
       <Ellipse x:Name="Portrait" Margin="4"/>
       <Path x:Name="Placeholder" Stroke="#93AFC3" StrokeThickness="1.6" HorizontalAlignment="Center" VerticalAlignment="Center"
        Data="M5 20V10A9 9 0 0 1 23 10V20L17 25V16L21 12H7L11 16V25Z M14 1V8"/>
      </Grid>
-     <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,8,0">
-      <TextBlock x:Name="Current" FontSize="20" FontWeight="Bold" Text="等待选人" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="54"/>
-      <TextBlock x:Name="Phase" Margin="0,6,0,0" Text="等待客户端" Foreground="{StaticResource Dim}" FontSize="12"/>
+     <StackPanel x:Name="SummaryInfo" Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
+      <TextBlock x:Name="Current" FontSize="20" FontWeight="Bold" Text="等待选人" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="48"/>
+      <TextBlock x:Name="Phase" Margin="0,2,0,0" Text="等待客户端" Foreground="{StaticResource Dim}" FontSize="12" TextTrimming="CharacterEllipsis"/>
+      <Button x:Name="AutoStatusBtn" Style="{StaticResource QuietStatusAction}" Visibility="Collapsed"
+       Margin="-6,0,0,-2" ToolTip="当前已开启的自动化项，点击打开设置进行调整" AutomationProperties.Name="自动化设置">
+       <Grid>
+        <Grid.ColumnDefinitions>
+         <ColumnDefinition Width="Auto"/>
+         <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+        <Ellipse x:Name="AutoStatusDot" Width="5" Height="5" Fill="{StaticResource Mint}" VerticalAlignment="Center" Margin="0,1,5,0"/>
+        <TextBlock x:Name="AutoStatusText" Grid.Column="1" FontSize="12" VerticalAlignment="Center"
+         TextTrimming="CharacterEllipsis" AutomationProperties.LiveSetting="Polite"/>
+       </Grid>
+      </Button>
      </StackPanel>
-     <Border Grid.Column="2" BorderThickness="1,0,0,0" BorderBrush="#344857" VerticalAlignment="Center" Padding="15,0,0,0">
-      <StackPanel>
-       <Button x:Name="CreateLobby" Content="创建海克斯房" Style="{StaticResource PrimaryAction}"
-        Height="27" Margin="0,0,0,2" FontWeight="Bold" ToolTipService.ShowOnDisabled="True"
-        ToolTip="客户端已连接且空闲时可创建海克斯大乱斗房间，进房后请手动开始匹配。"/>
-       <CheckBox x:Name="AutoAccept" Content="自动接受对局"
-        ToolTip="海克斯大乱斗和普通大乱斗匹配成功后，自动接受对局。"/>
-       <CheckBox x:Name="AutoReturn" Content="自动返回房间"
-        ToolTip="进入点赞页或战绩页 3 秒后尝试回房，可能跳过点赞，不会自动开始匹配。"/>
-      </StackPanel>
-     </Border>
+     <Button x:Name="CreateLobby" Grid.Column="2" Content="创建海克斯房" Style="{StaticResource PrimaryAction}"
+      Height="32" MinWidth="112" Padding="14,0" FontSize="13" FontWeight="Bold"
+      VerticalAlignment="Center" HorizontalAlignment="Right" ToolTipService.ShowOnDisabled="True"
+      ToolTip="客户端已连接且空闲时可创建海克斯大乱斗房间，进房后请手动开始匹配。"/>
     </Grid>
    </Border>
    <Grid x:Name="BenchArea" Grid.Row="2" Margin="20,0">
@@ -398,6 +426,10 @@
        <TextBlock Text="启动英雄联盟"/>
       </StackPanel>
      </Button>
+     <Button x:Name="CancelReturn" Visibility="Collapsed" HorizontalAlignment="Center" Height="26"
+      Padding="12,0" Margin="0,10,0,0" Style="{StaticResource SecondaryPill}" FontSize="12"
+      Content="关闭自动回房" AutomationProperties.Name="关闭自动返回房间"
+      ToolTip="立即取消本次回房并关闭「自动返回房间」"/>
     </StackPanel>
    </Grid>
    <Border x:Name="HistoryFrame" Grid.Row="3" Background="{StaticResource HistoryBg}" BorderThickness="0,1,0,0" BorderBrush="{StaticResource Divider}" Padding="20,0,16,8">
@@ -405,7 +437,7 @@
      <Grid.RowDefinitions><RowDefinition Height="34"/><RowDefinition/></Grid.RowDefinitions>
      <Grid>
       <TextBlock Text="操作记录" FontSize="13" FontWeight="Bold" VerticalAlignment="Center"/>
-      <TextBlock x:Name="HistoryVersion" Text="v1.8.0" FontFamily="Consolas" FontSize="11"
+      <TextBlock x:Name="HistoryVersion" Text="v1.8.1" FontFamily="Consolas" FontSize="11"
        Foreground="{StaticResource Dim}" Opacity="0.7" HorizontalAlignment="Right" VerticalAlignment="Center"/>
      </Grid>
      <ScrollViewer x:Name="History" Grid.Row="1" VerticalScrollBarVisibility="Auto" Focusable="False" KeyboardNavigation.TabNavigation="Once">
@@ -471,39 +503,53 @@
    </Border>
    <Grid x:Name="MoreMenuLayer" Grid.RowSpan="4" Panel.ZIndex="30" Visibility="Collapsed">
     <Border x:Name="MoreMenuBackdrop" Background="#01000000"/>
-    <Border x:Name="MoreMenu" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,42,10,0"
-     Width="206" Background="{StaticResource SummaryBg}" BorderBrush="#3B5266" BorderThickness="1"
+    <Border x:Name="MoreMenu" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,42,10,10"
+     Width="216" Background="{StaticResource SummaryBg}" BorderBrush="#3B5266" BorderThickness="1"
      CornerRadius="7" Padding="6">
      <Border.Effect>
       <DropShadowEffect BlurRadius="16" ShadowDepth="4" Direction="270" Opacity="0.48" Color="#000000"/>
      </Border.Effect>
-     <StackPanel>
-      <CheckBox x:Name="CheckUpdates" Content="启动检查更新" FontSize="12" Height="28" Margin="8,2"
-       AutomationProperties.Name="启动时检查更新" ToolTip="启动后自动在后台检查 GitHub Releases 新版本"/>
-      <Border Height="1" Background="{StaticResource Divider}" Margin="4,4"/>
-      <Button x:Name="CheckUpdateBtn" Style="{StaticResource MenuAction}" FontSize="12"
-       AutomationProperties.Name="检查更新" ToolTip="立即检查 GitHub Releases 是否有新版本">
-       <Grid>
-        <TextBlock Text="检查更新" VerticalAlignment="Center"/>
-        <TextBlock x:Name="CheckUpdateHint" Text="" FontSize="11" Foreground="{StaticResource Dim}"
-         HorizontalAlignment="Right" VerticalAlignment="Center"/>
+     <ScrollViewer x:Name="MoreMenuScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+      Focusable="False">
+      <ScrollViewer.Resources><Style TargetType="ScrollBar" BasedOn="{StaticResource VerticalScroll}"/></ScrollViewer.Resources>
+      <StackPanel x:Name="MoreMenuStack">
+       <TextBlock x:Name="AutoGroupLabel" Text="自动化" FontSize="11" FontWeight="Bold"
+        Foreground="{StaticResource Dim}" Opacity="0.82" Margin="8,2,8,2"/>
+       <CheckBox x:Name="AutoAccept" Content="自动接受对局" FontSize="12" Height="28" Margin="8,1"
+        AutomationProperties.Name="自动接受对局"
+        ToolTip="海克斯大乱斗和普通大乱斗匹配成功后，自动接受对局。"/>
+       <CheckBox x:Name="AutoReturn" Content="自动返回房间" FontSize="12" Height="28" Margin="8,1"
+        AutomationProperties.Name="自动返回房间"
+        ToolTip="进入点赞页或战绩页 3 秒后尝试回房，可能跳过点赞，不会自动开始匹配。"/>
+       <Border x:Name="MenuDivider1" Height="1" Background="{StaticResource Divider}" Margin="4,5"/>
+       <TextBlock x:Name="AppGroupLabel" Text="应用" FontSize="11" FontWeight="Bold"
+        Foreground="{StaticResource Dim}" Opacity="0.82" Margin="8,1,8,2"/>
+       <CheckBox x:Name="CheckUpdates" Content="启动检查更新" FontSize="12" Height="28" Margin="8,1"
+        AutomationProperties.Name="启动时检查更新" ToolTip="启动后自动在后台检查 GitHub Releases 新版本"/>
+       <Button x:Name="CheckUpdateBtn" Style="{StaticResource MenuAction}" FontSize="12"
+        AutomationProperties.Name="检查更新" ToolTip="立即检查 GitHub Releases 是否有新版本">
+        <Grid>
+         <TextBlock Text="检查更新" VerticalAlignment="Center"/>
+         <TextBlock x:Name="CheckUpdateHint" Text="" FontSize="11" Foreground="{StaticResource Dim}"
+          HorizontalAlignment="Right" VerticalAlignment="Center"/>
+        </Grid>
+       </Button>
+       <Button x:Name="Help" Style="{StaticResource MenuAction}" FontSize="12"
+        AutomationProperties.Name="使用说明" ToolTip="查看使用说明与快捷键（F1）">
+        <Grid>
+         <TextBlock Text="使用说明" VerticalAlignment="Center"/>
+         <TextBlock Text="F1" FontFamily="Consolas" FontSize="11" Foreground="{StaticResource Dim}"
+          HorizontalAlignment="Right" VerticalAlignment="Center"/>
+        </Grid>
+       </Button>
+       <Border x:Name="MenuDivider2" Height="1" Background="{StaticResource Divider}" Margin="4,5"/>
+       <Grid x:Name="MenuFooterRow" Margin="8,2,8,2">
+        <TextBlock Text="海克斯秒换" FontSize="12" Foreground="{StaticResource Dim}" VerticalAlignment="Center"/>
+        <TextBlock x:Name="MenuVersion" Text="v1.8.1" FontFamily="Consolas" FontSize="11"
+         Foreground="{StaticResource Dim}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
        </Grid>
-      </Button>
-      <Button x:Name="Help" Style="{StaticResource MenuAction}" FontSize="12"
-       AutomationProperties.Name="使用说明" ToolTip="查看使用说明与快捷键（F1）">
-       <Grid>
-        <TextBlock Text="使用说明" VerticalAlignment="Center"/>
-        <TextBlock Text="F1" FontFamily="Consolas" FontSize="11" Foreground="{StaticResource Dim}"
-         HorizontalAlignment="Right" VerticalAlignment="Center"/>
-       </Grid>
-      </Button>
-      <Border Height="1" Background="{StaticResource Divider}" Margin="4,4"/>
-      <Grid Margin="8,2,8,2">
-       <TextBlock Text="海克斯秒换" FontSize="12" Foreground="{StaticResource Dim}" VerticalAlignment="Center"/>
-       <TextBlock x:Name="MenuVersion" Text="v1.8.0" FontFamily="Consolas" FontSize="11"
-        Foreground="{StaticResource Dim}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
-      </Grid>
-     </StackPanel>
+      </StackPanel>
+     </ScrollViewer>
     </Border>
    </Grid>
   </Grid>

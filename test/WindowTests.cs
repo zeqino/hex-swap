@@ -200,6 +200,44 @@ class WindowTests
         if (!control.IsEnabled || hit == null || (control != hit && !control.IsAncestorOf(hit)))
             throw new Exception("Unreachable control: " + control.Name);
     }
+    static void CheckInsideWindow(Window window, FrameworkElement control, string label)
+    {
+        window.UpdateLayout();
+        var topLeft = control.TranslatePoint(new Point(0, 0), window);
+        var bottomRight = control.TranslatePoint(new Point(control.ActualWidth, control.ActualHeight), window);
+        if (control.ActualWidth <= 0 || control.ActualHeight <= 0 ||
+            topLeft.X < 0 || topLeft.Y < 0 ||
+            bottomRight.X > window.ActualWidth + 0.5 || bottomRight.Y > window.ActualHeight + 0.5)
+        {
+            throw new Exception(string.Format(
+                "Control clipped outside window [{0}]: ({1:0.#},{2:0.#})-({3:0.#},{4:0.#}) in {5:0.#}x{6:0.#}",
+                label, topLeft.X, topLeft.Y, bottomRight.X, bottomRight.Y, window.ActualWidth, window.ActualHeight));
+        }
+    }
+    static void VerifyMoreMenuBounds(Window w, string modeLabel)
+    {
+        var menu = (Border)w.FindName("MoreMenu");
+        var accept = (CheckBox)w.FindName("AutoAccept");
+        var ret = (CheckBox)w.FindName("AutoReturn");
+        var checkUpdates = (CheckBox)w.FindName("CheckUpdates");
+        var checkBtn = (Button)w.FindName("CheckUpdateBtn");
+        var helpBtn = (Button)w.FindName("Help");
+        var footer = (FrameworkElement)w.FindName("MenuFooterRow");
+        var scroll = (ScrollViewer)w.FindName("MoreMenuScroll");
+        CheckInsideWindow(w, menu, modeLabel + ":MoreMenu");
+        CheckInsideWindow(w, accept, modeLabel + ":AutoAccept");
+        CheckInsideWindow(w, ret, modeLabel + ":AutoReturn");
+        CheckInsideWindow(w, checkUpdates, modeLabel + ":CheckUpdates");
+        CheckInsideWindow(w, checkBtn, modeLabel + ":CheckUpdateBtn");
+        CheckInsideWindow(w, helpBtn, modeLabel + ":Help");
+        CheckInsideWindow(w, footer, modeLabel + ":MenuFooterRow");
+        Check(scroll.ScrollableHeight == 0);
+        CheckHit(w, accept);
+        CheckHit(w, ret);
+        CheckHit(w, checkUpdates);
+        CheckHit(w, checkBtn);
+        CheckHit(w, helpBtn);
+    }
     static void UpdateBench(App app, params int[] ids)
     {
         app.engine.HandleEvent(new ClientEvent {
@@ -236,14 +274,16 @@ class WindowTests
         Check(((FrameworkElement)w.Content).LayoutTransform.Value.IsIdentity);
         CheckHit(w,input);
         CheckHit(w,(Button)w.FindName("WishlistBtn"));
-        CheckHit(w,(CheckBox)w.FindName("AutoAccept"));
-        CheckHit(w,(CheckBox)w.FindName("AutoReturn"));
         CheckHit(w,(Button)w.FindName("MoreBtn"));
+        var autoStatus = (Button)w.FindName("AutoStatusBtn");
+        if (autoStatus.Visibility == Visibility.Visible)
+        {
+            Check(autoStatus.ActualHeight >= 24);
+            CheckHit(w, autoStatus);
+        }
         app.SetMoreMenuOpen(true);
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-        CheckHit(w,(CheckBox)w.FindName("CheckUpdates"));
-        CheckHit(w,(Button)w.FindName("CheckUpdateBtn"));
-        CheckHit(w,(Button)w.FindName("Help"));
+        VerifyMoreMenuBounds(w, "compact-390x378");
         app.SetMoreMenuOpen(false);
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         CheckHit(w,(Button)grid.Children[4]);
@@ -264,7 +304,12 @@ class WindowTests
         app.FitWorkArea(new Size(1024,768));
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         Check(w.ActualWidth==466 && w.ActualHeight==528 && scroll.ScrollableHeight==0);
-        Console.WriteLine("PASS compact mode keeps full-size inputs and both bench rows accessible");
+        app.SetMoreMenuOpen(true);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        VerifyMoreMenuBounds(w, "regular-466x528");
+        app.SetMoreMenuOpen(false);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Console.WriteLine("PASS compact mode keeps full-size inputs, unclipped settings popover and both bench rows accessible");
     }
 
     static async Task TestSwapWait(App app, UniformGrid grid, long sent)
@@ -541,18 +586,23 @@ class WindowTests
         engine.NowMs=()=>now;
         var returnGate=new TaskCompletionSource<bool>();
         engine.DelayAsync=(ms,ct)=>returnGate.Task;
+        var cancelReturnBtn = (Button)w.FindName("CancelReturn");
         flow("PreEndOfGame");
-        Check(reason.Text.Contains("3 秒"));
+        Check(reason.Text.Contains("3 秒") && cancelReturnBtn.Visibility == Visibility.Visible);
+        CheckHit(w, cancelReturnBtn);
         now+=1000;
         app.UpdateTimers(true);
         Check(reason.Text.Contains("2 秒"));
         flow("EndOfGame");
-        Check(reason.Text.Contains("2 秒"));
+        Check(reason.Text.Contains("2 秒") && cancelReturnBtn.Visibility == Visibility.Visible);
         Capture(w,"returning");
-        autoReturn.IsChecked=false;
+        ((IInvokeProvider)new ButtonAutomationPeer(cancelReturnBtn)).Invoke();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         returnGate.SetResult(true);
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-        Check(reason.Text=="战绩结算" && demo.Session.phase=="EndOfGame");
+        Check(!app.options.AutoReturn && autoReturn.IsChecked == false &&
+            cancelReturnBtn.Visibility == Visibility.Collapsed &&
+            reason.Text=="战绩结算" && demo.Session.phase=="EndOfGame");
         engine.DelayAsync=(ms,ct)=>Task.FromResult(0);
         autoReturn.IsChecked=true;
         Check(reason.Text=="已请求返回房间" && demo.Session.phase=="Lobby");
@@ -562,9 +612,11 @@ class WindowTests
         demo.RejectReturn=true;
         flow("InProgress");
         flow("PreEndOfGame");
-        Check(reason.Text.Contains("等待战绩页") && ((TextBlock)w.FindName("Hint")).Text.Contains("取消重试"));
+        Check(reason.Text.Contains("等待战绩页") && ((TextBlock)w.FindName("Hint")).Text.Contains("取消重试") &&
+            cancelReturnBtn.Visibility == Visibility.Visible);
         flow("EndOfGame");
-        Check(reason.Text=="自动返回房间失败" && ((TextBlock)w.FindName("Hint")).Text.Contains("手动返回"));
+        Check(reason.Text=="自动返回房间失败" && ((TextBlock)w.FindName("Hint")).Text.Contains("手动返回") &&
+            cancelReturnBtn.Visibility == Visibility.Collapsed);
         Capture(w,"return-failed");
         Console.WriteLine("PASS countdown, cancellation, return request, lobby and recovery states");
     }
@@ -1267,7 +1319,7 @@ class WindowTests
 
             var openedUrls = new System.Collections.Generic.List<string>();
             int exitCalls = 0;
-            var fake = new FakeUpdater(new Version(1, 8, 0, 0));
+            var fake = new FakeUpdater(new Version(1, 8, 1, 0));
             app.UpdaterClient = fake;
             app.OpenBrowser = url => openedUrls.Add(url);
             app.RequestAppExit = () => exitCalls++;
@@ -1349,7 +1401,7 @@ class WindowTests
             app.UpToDateAutoDismissMs = 150;
             await app.CheckForUpdatesAsync(true);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            Check(banner.Visibility == Visibility.Visible && statusText.Text.Contains("已是最新版 v1.8.0") &&
+            Check(banner.Visibility == Visibility.Visible && statusText.Text.Contains("已是最新版 v1.8.1") &&
                 nowBtn.Visibility == Visibility.Collapsed);
             var dismissSw = System.Diagnostics.Stopwatch.StartNew();
             while (banner.Visibility != Visibility.Collapsed && dismissSw.ElapsedMilliseconds < 1500)
@@ -1453,7 +1505,7 @@ class WindowTests
                 await loadedFail.Task;
 
                 var failUrls = new System.Collections.Generic.List<string>();
-                var fakeFail = new FakeUpdater(new Version(1, 8, 0, 0));
+                var fakeFail = new FakeUpdater(new Version(1, 8, 1, 0));
                 fakeFail.OnCheck = ct => Task.FromResult(new UpdateCheckResult
                 {
                     Status = UpdateCheckStatus.UpdateAvailable,
@@ -1548,7 +1600,7 @@ class WindowTests
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         var help = app.HelpPanel;
         Check(help != null && help.IsVisible && !app.IsMoreMenuOpen && help.Background == field &&
-            help.VersionBadge.Text == "v1.8.0" && help.BodyScroll != null);
+            help.VersionBadge.Text == "v1.8.1" && help.BodyScroll != null);
         help.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(help), 0, Key.Escape)
             { RoutedEvent = UIElement.PreviewKeyDownEvent });
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
@@ -1647,24 +1699,53 @@ class WindowTests
                 app.SettingsFile=tempSettings;
                 try
                 {
+                    var moreMenu = (Border)w.FindName("MoreMenu");
+                    var summaryGrid = (Grid)w.FindName("Summary");
                     var autoAccept=(CheckBox)w.FindName("AutoAccept");
-                    Check(!((Button)w.FindName("CreateLobby")).IsEnabled && app.engine.Phase=="ChampSelect");
-                    CheckHit(w, autoAccept);
-                    Check(autoAccept.IsChecked==true && w.FindName("Mayhem")==null && w.FindName("Aram")==null);
-                    var acceptToggle=(IToggleProvider)new CheckBoxAutomationPeer(autoAccept);
-                    acceptToggle.Toggle();
-                    Check(!app.options.AutoAccept && !Options.Read(tempSettings).AutoAccept);
                     var autoReturn=(CheckBox)w.FindName("AutoReturn");
-                    CheckHit(w, autoReturn);
-                    Check(autoReturn.IsChecked==false);
-                    var toggle=(IToggleProvider)new CheckBoxAutomationPeer(autoReturn);
-                    toggle.Toggle();
-                    Check(app.options.AutoReturn && Options.Read(tempSettings).AutoReturn && !app.options.AutoAccept);
+                    var autoStatusBtn=(Button)w.FindName("AutoStatusBtn");
+                    var autoStatusText=(TextBlock)w.FindName("AutoStatusText");
+                    Check(!((Button)w.FindName("CreateLobby")).IsEnabled && app.engine.Phase=="ChampSelect");
+                    Check(!summaryGrid.IsAncestorOf(autoAccept) && !summaryGrid.IsAncestorOf(autoReturn));
+                    Check(autoAccept.IsChecked==true && autoReturn.IsChecked==false &&
+                        w.FindName("Mayhem")==null && w.FindName("Aram")==null);
+
+                    // State 1 (default): AutoAccept ON, AutoReturn OFF -> quiet status echo visible & opens MoreMenu on click
+                    Check(autoStatusBtn.Visibility == Visibility.Visible && autoStatusBtn.ActualHeight >= 24 &&
+                        autoStatusText.Text == "已开：自动接受" && !app.IsMoreMenuOpen);
+                    CheckHit(w, autoStatusBtn);
+                    ((IInvokeProvider)new ButtonAutomationPeer(autoStatusBtn)).Invoke();
+                    await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                    Check(app.IsMoreMenuOpen);
+                    VerifyMoreMenuBounds(w, "regular-from-status");
+                    Check(moreMenu.IsAncestorOf(autoAccept) && moreMenu.IsAncestorOf(autoReturn));
+
+                    var acceptToggle=(IToggleProvider)new CheckBoxAutomationPeer(autoAccept);
+                    var returnToggle=(IToggleProvider)new CheckBoxAutomationPeer(autoReturn);
+
+                    // State 2: both OFF -> status echo collapsed
                     acceptToggle.Toggle();
-                    Check(app.options.AutoAccept && Options.Read(tempSettings).AutoAccept && app.options.AutoReturn);
-                    toggle.Toggle();
-                    Check(!app.options.AutoReturn && !Options.Read(tempSettings).AutoReturn);
-                    Console.WriteLine("PASS independent auto-accept and auto-return switches and persistence");
+                    Check(!app.options.AutoAccept && !Options.Read(tempSettings).AutoAccept &&
+                        autoStatusBtn.Visibility == Visibility.Collapsed && autoStatusText.Text == "");
+
+                    // State 3: AutoAccept OFF, AutoReturn ON -> "已开：自动回房"
+                    returnToggle.Toggle();
+                    Check(app.options.AutoReturn && Options.Read(tempSettings).AutoReturn && !app.options.AutoAccept &&
+                        autoStatusBtn.Visibility == Visibility.Visible && autoStatusText.Text == "已开：自动回房");
+
+                    // State 4: both ON -> "已开：自动接受 · 自动回房"
+                    acceptToggle.Toggle();
+                    Check(app.options.AutoAccept && Options.Read(tempSettings).AutoAccept && app.options.AutoReturn &&
+                        autoStatusBtn.Visibility == Visibility.Visible && autoStatusText.Text == "已开：自动接受 · 自动回房");
+
+                    // Restore default (AutoAccept ON, AutoReturn OFF) and close popover
+                    returnToggle.Toggle();
+                    Check(!app.options.AutoReturn && !Options.Read(tempSettings).AutoReturn &&
+                        autoStatusBtn.Visibility == Visibility.Visible && autoStatusText.Text == "已开：自动接受");
+                    app.SetMoreMenuOpen(false);
+                    await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                    Check(!app.IsMoreMenuOpen);
+                    Console.WriteLine("PASS settings popover automation toggles, 4-state status echo, click-to-open & persistence");
 
                     delayMin.Text="350";
                     MoveFocus(delayMin,delayMax);
