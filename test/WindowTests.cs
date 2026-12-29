@@ -238,6 +238,9 @@ class WindowTests
         CheckHit(w,(Button)w.FindName("WishlistBtn"));
         CheckHit(w,(CheckBox)w.FindName("AutoAccept"));
         CheckHit(w,(CheckBox)w.FindName("AutoReturn"));
+        CheckHit(w,(CheckBox)w.FindName("CheckUpdates"));
+        CheckHit(w,(Button)w.FindName("CheckUpdateBtn"));
+        CheckHit(w,(Button)w.FindName("Help"));
         CheckHit(w,(Button)grid.Children[4]);
         Check(AutomationProperties.GetName((Button)grid.Children[0]).Contains("戈拉斯克"));
         Capture(w,"compact");
@@ -1032,6 +1035,302 @@ class WindowTests
         Console.WriteLine("PASS polling fallback UI indicator: show in Gold, compact width fit, disconnect precedence, auto-restore");
     }
 
+    sealed class FakeUpdater : IUpdater
+    {
+        public Version CurrentVersion { get; set; }
+        public Func<CancellationToken, Task<UpdateCheckResult>> OnCheck { get; set; }
+        public Func<UpdateInfo, string, Action<UpdateProgress>, CancellationToken, Task<UpdateApplyResult>> OnDownload { get; set; }
+        public Func<string, string, int, bool> OnLaunch { get; set; }
+        public int CheckCalls, DownloadCalls, LaunchCalls;
+        public string LastLaunchedStagedPath;
+
+        public FakeUpdater(Version current)
+        {
+            CurrentVersion = current;
+        }
+
+        public Task<UpdateCheckResult> CheckLatestAsync(CancellationToken token)
+        {
+            CheckCalls++;
+            return OnCheck(token);
+        }
+
+        public Task<UpdateApplyResult> DownloadAndPrepareAsync(
+            UpdateInfo release, string targetExePath, Action<UpdateProgress> onProgress, CancellationToken token)
+        {
+            DownloadCalls++;
+            return OnDownload(release, targetExePath, onProgress, token);
+        }
+
+        public bool LaunchReplacement(string targetExePath, string stagedPath, int currentPid, out string errorMessage)
+        {
+            LaunchCalls++;
+            LastLaunchedStagedPath = stagedPath;
+            errorMessage = null;
+            if (OnLaunch != null)
+            {
+                bool ok = OnLaunch(targetExePath, stagedPath, currentPid);
+                if (!ok) errorMessage = "模拟替换失败";
+                return ok;
+            }
+            return true;
+        }
+
+        public void Dispose() { }
+    }
+
+    static async Task TestUpdaterUiAndFlows(App app)
+    {
+        var w = app.window;
+        var banner = (Border)w.FindName("UpdateBanner");
+        var statusText = (TextBlock)w.FindName("UpdateStatus");
+        var nowBtn = (Button)w.FindName("UpdateNowBtn");
+        var notesBtn = (Button)w.FindName("UpdateNotesBtn");
+        var ignoreBtn = (Button)w.FindName("IgnoreUpdateBtn");
+        var checkBtn = (Button)w.FindName("CheckUpdateBtn");
+        var checkUpdatesToggle = (CheckBox)w.FindName("CheckUpdates");
+        var progressTrack = (Grid)w.FindName("UpdateProgressTrack");
+        var logs = (StackPanel)w.FindName("Logs");
+
+        var origUpdater = app.UpdaterClient;
+        var origBrowser = app.OpenBrowser;
+        var origExit = app.RequestAppExit;
+        var origExePath = app.GetCurrentExecutablePath;
+        var origAutoEnabled = app.AutoUpdateEnabled;
+        var origAutoDelay = app.AutoUpdateDelayMs;
+        var tempSettings = Path.Combine(Path.GetFullPath("output"), "updater-settings-" + Guid.NewGuid().ToString("N") + ".json");
+        app.SettingsFile = tempSettings;
+
+        try
+        {
+            // 0. Demo mode has no real updater client and stays completely offline
+            Check(origUpdater == null && !origAutoEnabled && banner.Visibility == Visibility.Collapsed);
+            Check(checkUpdatesToggle.IsChecked == true);
+            CheckHit(w, checkUpdatesToggle);
+            CheckHit(w, checkBtn);
+
+            // Toggle CheckUpdates persists to settings.json
+            var checkUpdatesPeer = (IToggleProvider)new CheckBoxAutomationPeer(checkUpdatesToggle);
+            checkUpdatesPeer.Toggle();
+            Check(!app.options.CheckUpdates && !Options.Read(tempSettings).CheckUpdates);
+            checkUpdatesPeer.Toggle();
+            Check(app.options.CheckUpdates && Options.Read(tempSettings).CheckUpdates);
+
+            var release = new UpdateInfo
+            {
+                TagName = "v1.8.0",
+                Version = new Version(1, 8, 0, 0),
+                ReleaseUrl = "https://github.com/zeqino/hex-swap/releases/tag/v1.8.0",
+                ExeDownloadUrl = "https://github.com/zeqino/hex-swap/releases/download/v1.8.0/HexSwap.exe",
+                SumsDownloadUrl = "https://github.com/zeqino/hex-swap/releases/download/v1.8.0/SHA256SUMS.txt",
+                ExeSize = 5120000
+            };
+
+            var openedUrls = new System.Collections.Generic.List<string>();
+            int exitCalls = 0;
+            var fake = new FakeUpdater(new Version(1, 7, 0, 0));
+            app.UpdaterClient = fake;
+            app.OpenBrowser = url => openedUrls.Add(url);
+            app.RequestAppExit = () => exitCalls++;
+            app.GetCurrentExecutablePath = () => @"C:\Temp\HexSwap.exe";
+            app.AutoUpdateEnabled = true;
+            app.AutoUpdateDelayMs = 0;
+
+            // 1. Auto check finds new version -> banner appears; compact 390x378 keeps all actions reachable
+            fake.OnCheck = ct => Task.FromResult(new UpdateCheckResult
+            {
+                Status = UpdateCheckStatus.UpdateAvailable,
+                CurrentVersion = fake.CurrentVersion,
+                Latest = release
+            });
+            await app.RunAutoUpdateCheckAsync();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(banner.Visibility == Visibility.Visible && statusText.Text.Contains("v1.8.0"));
+            CheckHit(w, nowBtn);
+            CheckHit(w, notesBtn);
+            CheckHit(w, ignoreBtn);
+            Capture(w, "update-available");
+
+            app.FitWorkArea(new Size(390, 378));
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            CheckHit(w, nowBtn);
+            CheckHit(w, notesBtn);
+            CheckHit(w, ignoreBtn);
+            Capture(w, "update-available-compact");
+            app.FitWorkArea(new Size(1024, 768));
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            // Clicking "查看日志" opens official GitHub Release URL
+            ((IInvokeProvider)new ButtonAutomationPeer(notesBtn)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(openedUrls.Count == 1 && openedUrls[0] == release.ReleaseUrl);
+
+            // 2. Clicking "忽略此版" persists IgnoredUpdateVersion and hides banner; next auto-check stays hidden
+            ((IInvokeProvider)new ButtonAutomationPeer(ignoreBtn)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(banner.Visibility == Visibility.Collapsed &&
+                app.options.IgnoredUpdateVersion == "v1.8.0" &&
+                Options.Read(tempSettings).IgnoredUpdateVersion == "v1.8.0");
+
+            await app.RunAutoUpdateCheckAsync();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(banner.Visibility == Visibility.Collapsed);
+
+            // 3. Manual check bypasses IgnoredUpdateVersion and shows new version again
+            ((IInvokeProvider)new ButtonAutomationPeer(checkBtn)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(banner.Visibility == Visibility.Visible && statusText.Text.Contains("v1.8.0"));
+
+            // 4. Manual check: UpToDate feedback & Failed feedback (while auto-check failure stays silent)
+            fake.OnCheck = ct => Task.FromResult(new UpdateCheckResult
+            {
+                Status = UpdateCheckStatus.UpToDate,
+                CurrentVersion = fake.CurrentVersion
+            });
+            ((IInvokeProvider)new ButtonAutomationPeer(checkBtn)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(banner.Visibility == Visibility.Visible && statusText.Text.Contains("已是最新版 v1.7.0") &&
+                nowBtn.Visibility == Visibility.Collapsed);
+            ((IInvokeProvider)new ButtonAutomationPeer(ignoreBtn)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(banner.Visibility == Visibility.Collapsed);
+
+            fake.OnCheck = ct => Task.FromResult(new UpdateCheckResult
+            {
+                Status = UpdateCheckStatus.Failed,
+                CurrentVersion = fake.CurrentVersion,
+                ErrorMessage = "请求超时"
+            });
+            int logCountBeforeSilent = logs.Children.Count;
+            await app.RunAutoUpdateCheckAsync();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(banner.Visibility == Visibility.Collapsed && logs.Children.Count == logCountBeforeSilent);
+
+            ((IInvokeProvider)new ButtonAutomationPeer(checkBtn)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(banner.Visibility == Visibility.Visible && statusText.Text.Contains("检查失败") &&
+                statusText.Text.Contains("请求超时"));
+            ((IInvokeProvider)new ButtonAutomationPeer(ignoreBtn)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(banner.Visibility == Visibility.Collapsed);
+
+            // 5. One-click update: progress stages, double-click guard, verification -> launch replacement + exit
+            fake.OnCheck = ct => Task.FromResult(new UpdateCheckResult
+            {
+                Status = UpdateCheckStatus.UpdateAvailable,
+                CurrentVersion = fake.CurrentVersion,
+                Latest = release
+            });
+            ((IInvokeProvider)new ButtonAutomationPeer(checkBtn)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(banner.Visibility == Visibility.Visible);
+
+            var dlGate = new TaskCompletionSource<UpdateApplyResult>();
+            Action<UpdateProgress> capturedProgress = null;
+            fake.OnDownload = (rel, exePath, onProg, ct) => {
+                capturedProgress = onProg;
+                onProg(new UpdateProgress { Stage = UpdateStage.DownloadingBinary, Percent = 42, BytesReceived = 2100000, TotalBytes = 5000000 });
+                return dlGate.Task;
+            };
+            ((IInvokeProvider)new ButtonAutomationPeer(nowBtn)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            // Second click while downloading is ignored (button disabled + guard)
+            nowBtn.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            Check(fake.DownloadCalls == 1 && !nowBtn.IsEnabled && !checkBtn.IsEnabled &&
+                progressTrack.Visibility == Visibility.Visible && statusText.Text.Contains("42%"));
+            Capture(w, "update-progress");
+
+            capturedProgress(new UpdateProgress { Stage = UpdateStage.Verifying, Percent = 100 });
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(statusText.Text.Contains("SHA-256"));
+
+            dlGate.SetResult(new UpdateApplyResult
+            {
+                Status = UpdateApplyStatus.ReadyToRestart,
+                StagedPath = @"C:\Temp\HexSwap.exe.update.ok.tmp",
+                FallbackUrl = release.ReleaseUrl
+            });
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(fake.LaunchCalls == 1 && fake.LastLaunchedStagedPath == @"C:\Temp\HexSwap.exe.update.ok.tmp" &&
+                exitCalls == 1 && statusText.Text.Contains("重启更新"));
+
+            // 6. Failure (SHA-256 mismatch) shows reason & allows fallback to open Release page
+            app.options.IgnoredUpdateVersion = "";
+            // Reset banner via fresh check on a new App instance or re-checking after failure:
+            // Simulate failure after check: first restore applying state via failed download on a fresh check
+            var appFail = new App(true, new Demo(), tempSettings);
+            var wFail = appFail.window;
+            try
+            {
+                wFail.ShowActivated = false;
+                wFail.ShowInTaskbar = false;
+                wFail.WindowStartupLocation = WindowStartupLocation.Manual;
+                wFail.Left = -9000;
+                wFail.Top = -9000;
+                var loadedFail = new TaskCompletionSource<bool>();
+                wFail.Loaded += delegate { loadedFail.TrySetResult(true); };
+                wFail.Show();
+                await loadedFail.Task;
+
+                var failUrls = new System.Collections.Generic.List<string>();
+                var fakeFail = new FakeUpdater(new Version(1, 7, 0, 0));
+                fakeFail.OnCheck = ct => Task.FromResult(new UpdateCheckResult
+                {
+                    Status = UpdateCheckStatus.UpdateAvailable,
+                    CurrentVersion = fakeFail.CurrentVersion,
+                    Latest = release
+                });
+                fakeFail.OnDownload = (rel, exePath, onProg, ct) => Task.FromResult(new UpdateApplyResult
+                {
+                    Status = UpdateApplyStatus.Failed,
+                    ErrorMessage = "SHA-256 校验未通过，已删除临时文件",
+                    FallbackUrl = release.ReleaseUrl
+                });
+                appFail.UpdaterClient = fakeFail;
+                appFail.OpenBrowser = url => failUrls.Add(url);
+                appFail.GetCurrentExecutablePath = () => @"C:\Temp\HexSwap.exe";
+
+                await appFail.CheckForUpdatesAsync(true);
+                await appFail.ApplyUpdateAsync();
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                var failStatus = (TextBlock)wFail.FindName("UpdateStatus");
+                var failNotesBtn = (Button)wFail.FindName("UpdateNotesBtn");
+                Check(failStatus.Text.Contains("SHA-256") && failNotesBtn.Content.ToString() == "打开下载页" && failUrls.Count == 0);
+                ((IInvokeProvider)new ButtonAutomationPeer(failNotesBtn)).Invoke();
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Check(failUrls.Count == 1 && failUrls[0] == release.ReleaseUrl);
+
+                // 7. PermissionDenied automatically falls back to opening Release page in browser
+                fakeFail.OnDownload = (rel, exePath, onProg, ct) => Task.FromResult(new UpdateApplyResult
+                {
+                    Status = UpdateApplyStatus.PermissionDenied,
+                    ErrorMessage = "当前目录无写入权限，已为你打开发布页手动下载替换",
+                    FallbackUrl = release.ReleaseUrl
+                });
+                await appFail.ApplyUpdateAsync();
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Check(failStatus.Text.Contains("无写入权限") && failUrls.Count == 2 && failUrls[1] == release.ReleaseUrl);
+            }
+            finally { wFail.Close(); }
+
+            Console.WriteLine("PASS updater UI: auto/manual check, ignore persistence, progress stages, launch restart, failure & permission fallback");
+        }
+        finally
+        {
+            app.UpdaterClient = origUpdater;
+            app.OpenBrowser = origBrowser;
+            app.RequestAppExit = origExit;
+            app.GetCurrentExecutablePath = origExePath;
+            app.AutoUpdateEnabled = origAutoEnabled;
+            app.AutoUpdateDelayMs = origAutoDelay;
+            app.options.CheckUpdates = true;
+            app.options.IgnoredUpdateVersion = "";
+            app.SettingsFile = null;
+            banner.Visibility = Visibility.Collapsed;
+            if (File.Exists(tempSettings)) File.Delete(tempSettings);
+        }
+    }
+
     [STAThread]
     static int Main()
     {
@@ -1246,6 +1545,7 @@ class WindowTests
                 await TestMatchStatus(app,demo);
                 await TestWishlistUiAndFlow(app,demo);
                 await TestPollingFallbackIndicator(app);
+                await TestUpdaterUiAndFlows(app);
                 TestSmartTopmost(app,demo);
                 await TestWindowPositionMemory();
                 app.engine.Error=-3;

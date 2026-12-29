@@ -27,6 +27,8 @@ namespace HexSwap
         public double? WindowY { get; set; }
         public int[] Wishlist { get; set; }
         public bool AutoWishlist { get; set; }
+        public bool CheckUpdates { get; set; }
+        public string IgnoredUpdateVersion { get; set; }
         public Options()
         {
             AutoAccept = true;
@@ -36,6 +38,8 @@ namespace HexSwap
             DelayMaxMs = DefaultDelayMaxMs;
             Wishlist = new int[0];
             AutoWishlist = false;
+            CheckUpdates = true;
+            IgnoredUpdateVersion = "";
         }
         public bool CanAutoAccept(int queue) { return AutoAccept && Flow.IsSupportedQueue(queue); }
 
@@ -101,6 +105,17 @@ namespace HexSwap
                     if (id > 0 && seen.Add(id)) cleaned.Add(id);
                 }
                 Wishlist = cleaned.ToArray();
+            }
+            if (String.IsNullOrWhiteSpace(IgnoredUpdateVersion))
+            {
+                IgnoredUpdateVersion = "";
+            }
+            else
+            {
+                string normalizedTag;
+                IgnoredUpdateVersion = Updater.TryNormalizeVersionTag(IgnoredUpdateVersion, out normalizedTag)
+                    ? normalizedTag
+                    : IgnoredUpdateVersion.Trim();
             }
         }
 
