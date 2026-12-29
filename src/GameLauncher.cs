@@ -64,17 +64,26 @@ namespace HexSwap
             return null;
         }
 
+        internal static string NormalizeInstallRoot(string root)
+        {
+            if (String.IsNullOrWhiteSpace(root) || !Regex.IsMatch(root, @"^[A-Za-z]:\\") ||
+                root.IndexOfAny(Path.GetInvalidPathChars()) >= 0)
+                return null;
+            string normalized = root.TrimEnd('\\', '/');
+            if (normalized.Length == 2 && normalized[1] == ':') normalized += "\\";
+            return normalized;
+        }
+
         internal static ProcessStartInfo BuildStartInfo(string weGame, string root)
         {
             if (weGame == null) return null;
             // StartFor selects League in WeGame. AutoLaunch requests the actual game start.
             string args = "--StartFor=26";
-            if (!String.IsNullOrWhiteSpace(root) && Regex.IsMatch(root, @"^[A-Za-z]:\\") &&
-                root.IndexOfAny(Path.GetInvalidPathChars()) < 0)
+            string normalized = NormalizeInstallRoot(root);
+            if (normalized != null && File.Exists(Path.Combine(normalized, @"LeagueClient\LeagueClient.exe")))
             {
-                root = root.TrimEnd('\\', '/');
-                if (File.Exists(Path.Combine(root, @"LeagueClient\LeagueClient.exe")))
-                    args += " --AddPath=\"" + root + "\"";
+                string addPath = normalized.EndsWith("\\", StringComparison.Ordinal) ? normalized + "\\" : normalized;
+                args += " --AddPath=\"" + addPath + "\"";
             }
             return new ProcessStartInfo(weGame, args + " --AutoLaunch=1") {
                 WorkingDirectory = Path.GetDirectoryName(weGame), UseShellExecute = true

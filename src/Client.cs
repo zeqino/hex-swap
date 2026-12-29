@@ -8,6 +8,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Security;
 using System.Net.WebSockets;
+using System.Runtime.Versioning;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -15,6 +16,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using Microsoft.Win32;
+
+[assembly: TargetFramework(".NETFramework,Version=v4.8")]
 
 namespace HexSwap
 {
@@ -197,7 +200,8 @@ namespace HexSwap
 
     internal sealed class LcuEventStream : IClientEventStream
     {
-        const int MaxMessageBytes = 4 * 1024 * 1024;
+        internal const int MaxMessageBytes = 4 * 1024 * 1024;
+        internal const int MaxRetainedBufferBytes = 256 * 1024;
         const string FlowPath = "/lol-gameflow/v1/session";
         const string ChampPath = "/lol-champ-select/v1/session";
         const string ReadyPath = "/lol-matchmaking/v1/ready-check";
@@ -212,7 +216,18 @@ namespace HexSwap
         readonly MemoryStream message = new MemoryStream();
         bool disposed;
 
+        internal int BufferCapacity { get { return message.Capacity; } }
+
         internal LcuEventStream(WebSocket socket) { this.socket = socket; }
+
+        void ShrinkBufferIfNeeded()
+        {
+            if (message.Capacity > MaxRetainedBufferBytes)
+            {
+                message.SetLength(0);
+                message.Capacity = 0;
+            }
+        }
 
         public async Task<ClientEvent> Next(CancellationToken token)
         {
@@ -242,8 +257,12 @@ namespace HexSwap
                 } while (!result.EndOfMessage);
 
                 if (oversized || result.MessageType != WebSocketMessageType.Text || message.Length == 0)
+                {
+                    ShrinkBufferIfNeeded();
                     continue;
+                }
                 string text = Encoding.UTF8.GetString(message.GetBuffer(), 0, (int)message.Length);
+                ShrinkBufferIfNeeded();
                 ClientEvent ev = ParseWampEvent(text);
                 if (ev != null) return ev;
             }
@@ -253,7 +272,7 @@ namespace HexSwap
         internal static ClientEvent ParseWampEvent(string json)
         {
             if (String.IsNullOrWhiteSpace(json)) return null;
-            var serializer = new JavaScriptSerializer();
+            var serializer = new JavaScriptSerializer { MaxJsonLength = MaxMessageBytes };
             object parsed;
             try { parsed = serializer.DeserializeObject(json.TrimStart('\uFEFF')); }
             catch (Exception) { return null; }
@@ -321,6 +340,9 @@ namespace HexSwap
         const string ChampPath = "/lol-champ-select/v1/session";
         const string ReadyPath = "/lol-matchmaking/v1/ready-check";
 
+        internal const int MaxLockfileBytes = 4096;
+        internal int EventConnectTimeoutMs = 3000;
+
         internal LeagueClient(int port, string token)
         {
             this.port = port;
@@ -328,7 +350,7 @@ namespace HexSwap
             // The LCU presents a self-signed certificate on loopback. This handler never
             // follows redirects, uses a proxy, or accepts an external request target.
             var handler = new HttpClientHandler {
-                SslProtocols = System.Security.Authentication.SslProtocols.Tls12,
+                SslProtocols = System.Security.Authentication.SslProtocols.None,
                 UseProxy = false, AllowAutoRedirect = false, UseCookies = false, MaxConnectionsPerServer = 6,
                 ServerCertificateCustomValidationCallback = (request, cert, chain, errors) =>
                     request.RequestUri.Host == "127.0.0.1" && request.RequestUri.Port == port
@@ -341,41 +363,123 @@ namespace HexSwap
             http.DefaultRequestHeaders.ExpectContinue = false;
         }
 
-        public async Task<IClientEventStream> OpenEvents(CancellationToken token)
+        internal static async Task SubscribeTopics(WebSocket ws, CancellationToken token)
         {
-            if (ServicePointManager.SecurityProtocol != (SecurityProtocolType)0 &&
-                (ServicePointManager.SecurityProtocol & SecurityProtocolType.Tls12) == 0)
-                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-            var ws = new ClientWebSocket();
-            ws.Options.Proxy = null;
-            ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(30);
-            ws.Options.SetRequestHeader("Authorization", "Basic " + authToken);
-            try
+            foreach (string topic in LcuEventStream.SubscribeTopics)
             {
-                using (new LoopbackTlsScope(port))
-                using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(token))
-                {
-                    connectCts.CancelAfter(3000);
-                    await ws.ConnectAsync(new Uri("wss://127.0.0.1:" + port + "/"), connectCts.Token).ConfigureAwait(false);
-                }
-                foreach (string topic in LcuEventStream.SubscribeTopics)
-                {
-                    byte[] payload = Encoding.UTF8.GetBytes("[5,\"" + topic + "\"]");
-                    await ws.SendAsync(new ArraySegment<byte>(payload), WebSocketMessageType.Text, true, token).ConfigureAwait(false);
-                }
-                return new LcuEventStream(ws);
+                byte[] payload = Encoding.UTF8.GetBytes("[5,\"" + topic + "\"]");
+                await ws.SendAsync(new ArraySegment<byte>(payload), WebSocketMessageType.Text, true, token).ConfigureAwait(false);
             }
-            catch
+        }
+
+        internal static async Task<IClientEventStream> OpenEventsCore(
+            Func<CancellationToken, Task<WebSocket>> connect, int timeoutMs, CancellationToken token)
+        {
+            WebSocket ws = null;
+            using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
-                ws.Dispose();
-                throw;
+                connectCts.CancelAfter(timeoutMs);
+                try
+                {
+                    ws = await connect(connectCts.Token).ConfigureAwait(false);
+                    await SubscribeTopics(ws, connectCts.Token).ConfigureAwait(false);
+                    return new LcuEventStream(ws);
+                }
+                catch (OperationCanceledException)
+                {
+                    if (ws != null) ws.Dispose();
+                    if (!token.IsCancellationRequested && connectCts.IsCancellationRequested)
+                        throw new TimeoutException("Timed out opening LCU event stream.");
+                    throw;
+                }
+                catch
+                {
+                    if (ws != null) ws.Dispose();
+                    throw;
+                }
             }
+        }
+
+        public Task<IClientEventStream> OpenEvents(CancellationToken token)
+        {
+            return OpenEventsCore(async ct => {
+                if (ServicePointManager.SecurityProtocol != (SecurityProtocolType)0 &&
+                    (ServicePointManager.SecurityProtocol & SecurityProtocolType.Tls12) == 0)
+                    ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                var ws = new ClientWebSocket();
+                ws.Options.Proxy = null;
+                ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(30);
+                ws.Options.SetRequestHeader("Authorization", "Basic " + authToken);
+                try
+                {
+                    using (new LoopbackTlsScope(port))
+                        await ws.ConnectAsync(new Uri("wss://127.0.0.1:" + port + "/"), ct).ConfigureAwait(false);
+                    return ws;
+                }
+                catch
+                {
+                    ws.Dispose();
+                    throw;
+                }
+            }, EventConnectTimeoutMs, token);
+        }
+
+        internal static string ResolveLockfileFolder(string executablePath, string installPath)
+        {
+            if (!String.IsNullOrWhiteSpace(executablePath) &&
+                executablePath.IndexOfAny(Path.GetInvalidPathChars()) < 0)
+            {
+                try
+                {
+                    string dir = Path.GetDirectoryName(executablePath);
+                    if (!String.IsNullOrEmpty(dir)) return dir;
+                }
+                catch (ArgumentException) { }
+            }
+            if (!String.IsNullOrWhiteSpace(installPath) &&
+                installPath.IndexOfAny(Path.GetInvalidPathChars()) < 0)
+            {
+                try { return Path.Combine(installPath, "LeagueClient"); }
+                catch (ArgumentException) { }
+            }
+            return null;
+        }
+
+        internal static bool TryReadLockfile(string path, int expectedPid, out int port, out string token)
+        {
+            port = 0;
+            token = null;
+            if (String.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+            byte[] buffer = new byte[MaxLockfileBytes + 1];
+            int total = 0;
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                while (total < buffer.Length)
+                {
+                    int read = stream.Read(buffer, total, buffer.Length - total);
+                    if (read <= 0) break;
+                    total += read;
+                }
+            }
+            if (total == 0 || total > MaxLockfileBytes) return false;
+            string[] fields = Encoding.UTF8.GetString(buffer, 0, total).TrimStart('\uFEFF').Trim().Split(':');
+            int parsedPort;
+            if (fields.Length == 5 && fields[0] == "LeagueClient" && fields[1] == expectedPid.ToString()
+                && fields[4] == "https" && fields[3].Length > 0
+                && Int32.TryParse(fields[2], out parsedPort) && parsedPort > 0 && parsedPort <= 65535)
+            {
+                port = parsedPort;
+                token = fields[3];
+                return true;
+            }
+            return false;
         }
 
         public static IClient Connect()
         {
-            int session = Process.GetCurrentProcess().SessionId;
-            string command = null, folder = null;
+            int session;
+            using (var current = Process.GetCurrentProcess()) session = current.SessionId;
+            string command = null, executablePath = null;
             int parent = 0;
             using (var search = new ManagementObjectSearcher(
                 "SELECT CommandLine,ExecutablePath,ParentProcessId FROM Win32_Process " +
@@ -388,7 +492,7 @@ namespace HexSwap
                 using (row)
                 {
                     command = row["CommandLine"] as string;
-                    folder = Path.GetDirectoryName(row["ExecutablePath"] as string);
+                    executablePath = row["ExecutablePath"] as string;
                     parent = Convert.ToInt32(row["ParentProcessId"]);
                 }
             }
@@ -399,25 +503,13 @@ namespace HexSwap
                 && port > 0 && port <= 65535)
                 return new LeagueClient(port, tokenMatch.Groups[1].Value);
 
-            if (String.IsNullOrEmpty(folder))
-            {
-                var root = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Tencent\LOL", "InstallPath", null) as string;
-                if (!String.IsNullOrEmpty(root)) folder = Path.Combine(root, "LeagueClient");
-            }
+            string installPath = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Tencent\LOL", "InstallPath", null) as string;
+            string folder = ResolveLockfileFolder(executablePath, installPath);
             if (!String.IsNullOrEmpty(folder))
             {
-                var path = Path.Combine(folder, "lockfile");
-                if (File.Exists(path))
-                {
-                    string[] fields;
-                    using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                    using (var reader = new StreamReader(stream))
-                        fields = reader.ReadToEnd().Trim().Split(':');
-                    if (fields.Length == 5 && fields[0] == "LeagueClient" && fields[1] == parent.ToString()
-                        && fields[4] == "https" && fields[3].Length > 0
-                        && Int32.TryParse(fields[2], out port) && port > 0 && port <= 65535)
-                        return new LeagueClient(port, fields[3]);
-                }
+                string lockToken;
+                if (TryReadLockfile(Path.Combine(folder, "lockfile"), parent, out port, out lockToken))
+                    return new LeagueClient(port, lockToken);
             }
             throw new ClientError(String.IsNullOrEmpty(command) ? -3 : -4);
         }

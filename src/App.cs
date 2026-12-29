@@ -3,6 +3,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -18,8 +21,8 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("海克斯秒换")]
 [assembly: AssemblyProduct("HexSwap")]
-[assembly: AssemblyVersion("1.4.1.0")]
-[assembly: AssemblyFileVersion("1.4.1.0")]
+[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyFileVersion("1.5.0.0")]
 
 namespace HexSwap
 {
@@ -30,6 +33,7 @@ namespace HexSwap
         delegate bool RefreshButton(bool timerOnly);
         readonly Dictionary<int,RefreshButton> refreshButtons = new Dictionary<int,RefreshButton>();
         readonly DispatcherTimer countdown = new DispatcherTimer { Interval=TimeSpan.FromMilliseconds(100) };
+        readonly DispatcherTimer positionSaveTimer = new DispatcherTimer { Interval=TimeSpan.FromMilliseconds(250) };
         readonly string file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "HexSwap", "settings.json");
         internal string SettingsFile { get; set; }
@@ -38,6 +42,11 @@ namespace HexSwap
         internal readonly Options options;
         readonly bool demo;
         internal Func<Task<LaunchResult>> LaunchGame;
+        internal Func<MonitorBounds[]> GetMonitors;
+        internal Func<PixelRect?> GetWindowPixelRect;
+        internal Action<PixelRect> ApplyWindowPixelRect;
+        internal Action SendToBottom;
+        bool applyingPosition, positionManaged, wasInGame;
         bool requestingLaunch;
         long launchDeadline;
         string launchProblem, launchRecovery;
@@ -54,27 +63,96 @@ namespace HexSwap
         Button ButtonOf(string key) { return Find<Button>(key); }
         string Name(int id) { return heroes.Name(id); }
 
-        [STAThread]
-        static void Main(string[] args)
+        static int fatalReported;
+
+        static void ReportUnhandled(Exception ex)
         {
-            bool demo = args.Contains("--demo");
-            bool first;
-            using (var mutex = new Mutex(true,@"Local\HexSwap.Desktop" + (demo ? ".Demo" : ""),out first))
+            if (Interlocked.Exchange(ref fatalReported, 1) != 0) return;
+            try
             {
-                if (!first) { MessageBox.Show("工具已在运行，请查看任务栏。","海克斯秒换"); return; }
-                var application = new Application();
-                var app = new App(demo);
-                app.window.Loaded += async delegate { await app.engine.Run(); };
-                application.Run(app.window);
+                string detail = ex == null ? "" : "\n\n" + ex.Message;
+                MessageBox.Show("程序遇到未预期的错误，即将退出。" + detail,
+                    "海克斯秒换", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            catch (Exception) { }
+        }
+
+        internal static Mutex TryAcquireInstance(string name)
+        {
+            bool first;
+            try
+            {
+                MutexSecurity security = null;
+                try
+                {
+                    using (var identity = WindowsIdentity.GetCurrent())
+                    {
+                        if (identity != null && identity.User != null)
+                        {
+                            security = new MutexSecurity();
+                            security.AddAccessRule(new MutexAccessRule(
+                                identity.User, MutexRights.FullControl, AccessControlType.Allow));
+                        }
+                    }
+                }
+                catch (Exception) { security = null; }
+                var mutex = security != null
+                    ? new Mutex(true, name, out first, security)
+                    : new Mutex(true, name, out first);
+                if (!first) { mutex.Dispose(); return null; }
+                return mutex;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return null;
             }
         }
 
-        internal App(bool demo, Demo preview=null)
+        [STAThread]
+        static void Main(string[] args)
+        {
+            AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e) {
+                ReportUnhandled(e.ExceptionObject as Exception);
+            };
+            TaskScheduler.UnobservedTaskException += delegate(object s, UnobservedTaskExceptionEventArgs e) {
+                e.SetObserved();
+            };
+            try
+            {
+                bool demo = args.Contains("--demo");
+                using (var mutex = TryAcquireInstance(@"Local\HexSwap.Desktop" + (demo ? ".Demo" : "")))
+                {
+                    if (mutex == null) { MessageBox.Show("工具已在运行，请查看任务栏。", "海克斯秒换"); return; }
+                    var application = new Application();
+                    application.DispatcherUnhandledException += delegate(object s, DispatcherUnhandledExceptionEventArgs e) {
+                        e.Handled = true;
+                        ReportUnhandled(e.Exception);
+                        try { application.Shutdown(1); } catch (Exception) { }
+                    };
+                    var app = new App(demo);
+                    app.window.Loaded += async delegate { await app.engine.Run(); };
+                    application.Run(app.window);
+                }
+            }
+            catch (Exception ex)
+            {
+                ReportUnhandled(ex);
+            }
+        }
+
+        internal App(bool demo, Demo preview=null, string settingsFile=null)
         {
             this.demo = demo;
+            SettingsFile = settingsFile;
             using (var input = Assembly.GetExecutingAssembly().GetManifestResourceStream("Main.xaml"))
                 window = (Window)XamlReader.Load(input);
-            options = demo ? new Options() : Options.Read(file);
+            options = settingsFile != null ? Options.Read(settingsFile) : demo ? new Options() : Options.Read(file);
+            if (options.HasWindowPosition())
+                window.WindowStartupLocation = WindowStartupLocation.Manual;
+            GetMonitors = () => EnumerateMonitors(window);
+            GetWindowPixelRect = ReadWindowPixelRect;
+            ApplyWindowPixelRect = WriteWindowPixelRect;
+            SendToBottom = DefaultSendToBottom;
             heroes = new HeroCatalog(demo ? null : Path.Combine(Path.GetDirectoryName(file),"heroes"));
             engine = new Engine(demo ? (Func<IClient>)(() => preview ?? new Demo()) : LeagueClient.Connect,options);
             heroes.Updated = id => {
@@ -83,9 +161,8 @@ namespace HexSwap
                     previousHero = -1;
                     Render();
                 }
-                if (id == 0)
-                    foreach (var update in refreshButtons.Values) update(false);
-                else if (refreshButtons.ContainsKey(id)) refreshButtons[id](false);
+                if (id != 0 && refreshButtons.ContainsKey(id))
+                    refreshButtons[id](false);
             };
             engine.Changed = async delegate {
                 Render();
@@ -96,19 +173,61 @@ namespace HexSwap
             engine.Name = Name;
             engine.StatusChanged = Render;
             countdown.Tick += delegate { UpdateTimers(true); };
-            window.Closing += delegate { CommitDelayRange(); };
+            positionSaveTimer.Tick += delegate {
+                positionSaveTimer.Stop();
+                RecordWindowPosition(true);
+            };
+            EventHandler onDisplayChanged = delegate {
+                if (window.IsLoaded && positionManaged)
+                    window.Dispatcher.BeginInvoke(new Action(delegate { FitCurrentMonitor(true); }));
+            };
+            Microsoft.Win32.SystemEvents.DisplaySettingsChanged += onDisplayChanged;
+            window.LocationChanged += delegate {
+                if (window.IsLoaded && !applyingPosition && window.WindowState == WindowState.Normal)
+                {
+                    positionSaveTimer.Stop();
+                    positionSaveTimer.Start();
+                }
+            };
+            window.StateChanged += delegate {
+                if (window.WindowState != WindowState.Normal) positionSaveTimer.Stop();
+            };
+            window.Closing += delegate {
+                positionSaveTimer.Stop();
+                CommitDelayRange();
+                RecordWindowPosition(true);
+            };
             window.Closed += delegate {
+                Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= onDisplayChanged;
+                positionSaveTimer.Stop();
                 countdown.Stop();
                 heroes.Updated = delegate {};
                 engine.Dispose();
             };
-            window.SourceInitialized += delegate { FitCurrentMonitor(); };
-            window.DpiChanged += delegate { window.Dispatcher.BeginInvoke(new Action(FitCurrentMonitor)); };
-            Find<Grid>("TitleBar").MouseLeftButtonDown += delegate(object s,MouseButtonEventArgs e) {
-                if (e.ButtonState == MouseButtonState.Pressed)
+            window.SourceInitialized += delegate {
+                if (options.HasWindowPosition())
                 {
-                    window.DragMove();
-                    FitCurrentMonitor();
+                    positionManaged = true;
+                    if (!RestoreWindowPosition()) FitCurrentMonitor(true);
+                }
+                else
+                {
+                    positionManaged = window.WindowStartupLocation == WindowStartupLocation.CenterScreen;
+                    FitCurrentMonitor(positionManaged);
+                }
+            };
+            window.DpiChanged += delegate {
+                window.Dispatcher.BeginInvoke(new Action(delegate { FitCurrentMonitor(positionManaged); }));
+            };
+            Find<Grid>("TitleBar").MouseLeftButtonDown += delegate(object s,MouseButtonEventArgs e) {
+                if (e.ButtonState == MouseButtonState.Pressed && Mouse.LeftButton == MouseButtonState.Pressed)
+                {
+                    positionSaveTimer.Stop();
+                    try { window.DragMove(); }
+                    catch (InvalidOperationException) { }
+                    positionManaged = true;
+                    FitCurrentMonitor(true);
+                    RecordWindowPosition(true);
                 }
             };
             ButtonOf("Exit").Click += delegate { window.Close(); };
@@ -117,7 +236,12 @@ namespace HexSwap
             ButtonOf("Minimize").Click += delegate { window.WindowState=WindowState.Minimized; };
             var pin = Find<ToggleButton>("Pin");
             pin.IsChecked = options.Pinned;
-            RoutedEventHandler onPin = delegate { options.Pinned=pin.IsChecked==true; UpdatePin(); Save(); };
+            RoutedEventHandler onPin = delegate {
+                options.Pinned = pin.IsChecked == true;
+                UpdatePin();
+                Describe();
+                Save();
+            };
             pin.Checked += onPin;
             pin.Unchecked += onPin;
             ButtonOf("Help").Click += delegate { Help(); };
@@ -163,16 +287,25 @@ namespace HexSwap
                 var box = Find<TextBox>(key);
                 box.Text = (key=="DelayMin" ? options.DelayMinMs : options.DelayMaxMs).ToString();
                 box.PreviewTextInput += delegate(object s,TextCompositionEventArgs e) {
-                    e.Handled = String.IsNullOrEmpty(e.Text) || e.Text.Any(ch => !Char.IsDigit(ch));
+                    e.Handled = String.IsNullOrEmpty(e.Text) || e.Text.Any(ch => ch < '0' || ch > '9');
                 };
                 box.PreviewKeyDown += delegate(object s,KeyEventArgs e) {
                     if (e.Key == Key.Space) { e.Handled = true; return; }
                     if (e.Key == Key.Enter) { CommitDelayRange(); Keyboard.ClearFocus(); e.Handled = true; }
                 };
                 DataObject.AddPastingHandler(box, delegate(object s,DataObjectPastingEventArgs e) {
-                    if (!e.DataObject.GetDataPresent(typeof(string))) { e.CancelCommand(); return; }
+                    e.CancelCommand();
+                    if (!e.DataObject.GetDataPresent(typeof(string))) return;
                     var pasted = (e.DataObject.GetData(typeof(string)) as string ?? "").Trim();
-                    if (pasted.Length == 0 || pasted.Any(ch => !Char.IsDigit(ch))) e.CancelCommand();
+                    if (pasted.Length == 0 || pasted.Any(ch => ch < '0' || ch > '9')) return;
+                    var current = box.Text ?? "";
+                    int start = box.SelectionStart;
+                    int length = box.SelectionLength;
+                    string next = current.Substring(0, start) + pasted + current.Substring(start + length);
+                    if (box.MaxLength > 0 && next.Length > box.MaxLength)
+                        next = next.Substring(0, box.MaxLength);
+                    box.Text = next;
+                    box.CaretIndex = Math.Min(start + pasted.Length, next.Length);
                 });
             }
             var range = Find<StackPanel>("DelayRange");
@@ -185,22 +318,202 @@ namespace HexSwap
             Render();
         }
 
-        void FitCurrentMonitor()
+        static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
+        const uint SWP_NOSIZE = 0x0001;
+        const uint SWP_NOMOVE = 0x0002;
+        const uint SWP_NOZORDER = 0x0004;
+        const uint SWP_NOACTIVATE = 0x0010;
+        const uint MONITOR_DEFAULTTONEAREST = 2;
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct POINT { public int X, Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct RECT { public int Left, Top, Right, Bottom; }
+
+        [DllImport("user32.dll")]
+        static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool SetWindowPos(IntPtr hwnd, IntPtr hwndInsertAfter, int x, int y, int cx, int cy, uint flags);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool IsIconic(IntPtr hwnd);
+
+        [DllImport("shcore.dll")]
+        static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+        static MonitorBounds[] EnumerateMonitors(Window window)
+        {
+            var screens = System.Windows.Forms.Screen.AllScreens;
+            if (screens == null || screens.Length == 0) return new MonitorBounds[0];
+            uint fallbackX = 96, fallbackY = 96;
+            var source = PresentationSource.FromVisual(window);
+            if (source != null && source.CompositionTarget != null)
+            {
+                var matrix = source.CompositionTarget.TransformToDevice;
+                if (matrix.M11 > 0) fallbackX = (uint)Math.Round(96.0 * matrix.M11);
+                if (matrix.M22 > 0) fallbackY = (uint)Math.Round(96.0 * matrix.M22);
+            }
+            var list = new List<MonitorBounds>(screens.Length);
+            foreach (var screen in screens)
+            {
+                var area = screen.WorkingArea;
+                if (area.Width <= 0 || area.Height <= 0) continue;
+                uint dpiX = fallbackX, dpiY = fallbackY;
+                try
+                {
+                    var center = new POINT { X = area.Left + area.Width / 2, Y = area.Top + area.Height / 2 };
+                    IntPtr monitor = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+                    uint x, y;
+                    if (monitor != IntPtr.Zero && GetDpiForMonitor(monitor, 0, out x, out y) == 0 && x > 0 && y > 0)
+                    {
+                        dpiX = x;
+                        dpiY = y;
+                    }
+                }
+                catch (DllNotFoundException) { }
+                catch (EntryPointNotFoundException) { }
+                list.Add(new MonitorBounds(new PixelRect(area.Left, area.Top, area.Right, area.Bottom), dpiX, dpiY));
+            }
+            return list.ToArray();
+        }
+
+        PixelRect? ReadWindowPixelRect()
+        {
+            var hwnd = new System.Windows.Interop.WindowInteropHelper(window).Handle;
+            if (hwnd == IntPtr.Zero || IsIconic(hwnd)) return null;
+            RECT rect;
+            if (!GetWindowRect(hwnd, out rect)) return null;
+            return new PixelRect(rect.Left, rect.Top, rect.Right, rect.Bottom);
+        }
+
+        void WriteWindowPixelRect(PixelRect rect)
+        {
+            var hwnd = new System.Windows.Interop.WindowInteropHelper(window).Handle;
+            if (hwnd == IntPtr.Zero) return;
+            SetWindowPos(hwnd, IntPtr.Zero, rect.Left, rect.Top, rect.Width, rect.Height,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+            RECT actual;
+            if (GetWindowRect(hwnd, out actual) &&
+                (actual.Left != rect.Left || actual.Top != rect.Top ||
+                 actual.Right != rect.Right || actual.Bottom != rect.Bottom))
+            {
+                SetWindowPos(hwnd, IntPtr.Zero, rect.Left, rect.Top, rect.Width, rect.Height,
+                    SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+
+        void DefaultSendToBottom()
+        {
+            var hwnd = new System.Windows.Interop.WindowInteropHelper(window).Handle;
+            if (hwnd == IntPtr.Zero) return;
+            SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+
+        void ApplyPlacement(MonitorBounds target, PixelRect placed)
+        {
+            applyingPosition = true;
+            try
+            {
+                FitWorkArea(new Size(target.WorkArea.Width * 96.0 / target.DpiX,
+                    target.WorkArea.Height * 96.0 / target.DpiY));
+                if (ApplyWindowPixelRect != null) ApplyWindowPixelRect(placed);
+            }
+            finally { applyingPosition = false; }
+        }
+
+        internal bool RestoreWindowPosition()
+        {
+            if (!options.HasWindowPosition()) return false;
+            var monitors = GetMonitors != null ? GetMonitors() : new MonitorBounds[0];
+            MonitorBounds target;
+            PixelRect placed;
+            if (!WindowPlacement.Resolve(options.WindowX.Value, options.WindowY.Value, monitors, out target, out placed))
+                return false;
+            ApplyPlacement(target, placed);
+            return true;
+        }
+
+        internal void EnsureWindowOnScreen()
+        {
+            if (window.WindowState != WindowState.Normal) return;
+            var current = GetWindowPixelRect != null ? GetWindowPixelRect() : null;
+            if (!current.HasValue || WindowPlacement.IsMinimizedCoordinate(current.Value.Left, current.Value.Top))
+                return;
+            var monitors = GetMonitors != null ? GetMonitors() : new MonitorBounds[0];
+            MonitorBounds target;
+            PixelRect placed;
+            if (!WindowPlacement.Resolve(current.Value.Left, current.Value.Top, monitors, out target, out placed))
+                return;
+            if (placed.Left != current.Value.Left || placed.Top != current.Value.Top ||
+                placed.Width != current.Value.Width || placed.Height != current.Value.Height)
+            {
+                ApplyPlacement(target, placed);
+            }
+        }
+
+        internal bool RecordWindowPosition(bool save)
+        {
+            if (window.WindowState != WindowState.Normal) return false;
+            if (double.IsNaN(window.Left) || double.IsInfinity(window.Left) ||
+                double.IsNaN(window.Top) || double.IsInfinity(window.Top)) return false;
+            var rect = GetWindowPixelRect != null ? GetWindowPixelRect() : null;
+            if (!rect.HasValue) return false;
+            int x = rect.Value.Left;
+            int y = rect.Value.Top;
+            if (WindowPlacement.IsMinimizedCoordinate(x, y)) return false;
+            bool changed = !options.WindowX.HasValue || !options.WindowY.HasValue ||
+                options.WindowX.Value != x || options.WindowY.Value != y;
+            options.WindowX = x;
+            options.WindowY = y;
+            if (save && changed) Save();
+            return true;
+        }
+
+        void FitCurrentMonitor(bool clampToWorkArea)
         {
             var source=PresentationSource.FromVisual(window);
             if (source==null || source.CompositionTarget==null) return;
             var handle=new System.Windows.Interop.WindowInteropHelper(window).Handle;
             var area=System.Windows.Forms.Screen.FromHandle(handle).WorkingArea;
-            var size=source.CompositionTarget.TransformFromDevice.Transform(new Vector(area.Width,area.Height));
-            if (size.X>0 && size.Y>0) FitWorkArea(new Size(size.X,size.Y));
+            double width = 0, height = 0;
+            try
+            {
+                uint dpiX, dpiY;
+                IntPtr monitor = MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST);
+                if (monitor != IntPtr.Zero && GetDpiForMonitor(monitor, 0, out dpiX, out dpiY) == 0 && dpiX > 0 && dpiY > 0)
+                {
+                    width = area.Width * 96.0 / dpiX;
+                    height = area.Height * 96.0 / dpiY;
+                }
+            }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
+            if (width <= 0 || height <= 0)
+            {
+                var size=source.CompositionTarget.TransformFromDevice.Transform(new Vector(area.Width,area.Height));
+                width = size.X;
+                height = size.Y;
+            }
+            if (width>0 && height>0) FitWorkArea(new Size(width,height));
+            if (clampToWorkArea) EnsureWindowOnScreen();
         }
 
         internal void FitWorkArea(Size work)
         {
             // Give the bench a scrollable viewport before shrinking text or targets.
-            double scale = Math.Min(1, Math.Min(work.Width / 390, work.Height / 378));
-            double width = Math.Min(466, work.Width / scale);
-            double height = Math.Min(528, work.Height / scale);
+            double width, height, scale;
+            WindowPlacement.ComputeLogicalSize(work.Width, work.Height, out width, out height, out scale);
             bool compact = height < 470;
             var rows = Find<Grid>("Layout").RowDefinitions;
             rows[0].Height = new GridLength(compact ? 40 : 46);
@@ -265,13 +578,36 @@ namespace HexSwap
             return options.DelayMinMs + (options.DelayMinMs == options.DelayMaxMs ? "" : "~" + options.DelayMaxMs) + "ms";
         }
 
+        internal bool IsInGame { get { return engine.Error == 0 && Engine.IsInGamePhase(engine.Phase); } }
+        internal bool IsTopmostSuppressed { get { return options.Pinned && IsInGame; } }
+
         void UpdatePin()
         {
-            window.Topmost = options.Pinned;
+            bool inGame = IsInGame;
+            bool effectiveTopmost = options.Pinned && !inGame;
+            bool suppressed = options.Pinned && inGame;
+            bool wasTopmost = window.Topmost;
+            bool enteredGame = inGame && !wasInGame;
+            wasInGame = inGame;
+
+            if (window.Topmost != effectiveTopmost)
+                window.Topmost = effectiveTopmost;
+
+            if (inGame && (enteredGame || wasTopmost))
+            {
+                if (SendToBottom != null) SendToBottom();
+            }
+
             var pin = Find<ToggleButton>("Pin");
-            pin.Foreground = options.Pinned ? Mint : Dim;
-            pin.ToolTip = options.Pinned ? "取消置顶" : "窗口置顶";
-            Find<RotateTransform>("PinAngle").Angle = options.Pinned ? 0 : 35;
+            pin.Foreground = effectiveTopmost ? Mint : suppressed ? Gold : Dim;
+            string tip = effectiveTopmost
+                ? "已置顶（点击取消置顶，对局中自动取消并沉底）"
+                : suppressed
+                    ? "对局中已自动取消置顶，结束后自动恢复"
+                    : "窗口置顶";
+            pin.ToolTip = tip;
+            System.Windows.Automation.AutomationProperties.SetHelpText(pin, tip);
+            Find<RotateTransform>("PinAngle").Angle = effectiveTopmost ? 0 : 35;
         }
 
         void Log(string text,bool error)
@@ -302,6 +638,7 @@ namespace HexSwap
             MessageBox.Show(window,
                 "游戏未运行时，点击「启动英雄联盟」可通过 WeGame 启动国服客户端。如需登录、验证、选区或更新，请在 WeGame 中完成。\n\n" +
                 "仅支持海克斯大乱斗与普通大乱斗。两种模式共用「自动接受对局」开关。最小化仍有效，关闭窗口即可停止。\n\n" +
+                "工具会自动记住上次拖拽后的窗口位置，并在多屏与不同缩放比例下防越界还原。标题栏图钉可切换窗口置顶（默认开启），进入对局后会自动取消置顶并沉底，对局结束后自动恢复。\n\n" +
                 "客户端已连接且空闲时，点击「创建海克斯房」可创建并进入海克斯大乱斗房间。已有队伍会保留，进房后请在客户端手动开始匹配。\n\n" +
                 "「自动返回房间」默认关闭。开启后，两种大乱斗从点赞页开始倒计时，3 秒后尝试回房，可能跳过点赞。没有点赞页时从战绩页开始。等待期间可关闭开关取消，不会自动开始匹配。\n\n" +
                 "开启「延迟换人」后，自己选完就能预约。即使我方 5 人已选完，也要等客户端确认初选阶段结束，首批候补英雄才统一开始 3 秒冷却。之后新上架的英雄单独计时。\n\n" +
@@ -462,9 +799,14 @@ namespace HexSwap
                 else if (engine.Phase=="WaitingForStats")
                     Empty("等待战绩结算",engine.Supported && options.AutoReturn
                         ? "进入点赞页或战绩页后开始回房倒计时" : "请在客户端查看结算结果");
-                else if (engine.Phase=="InProgress" || engine.Phase=="GameStart" || engine.Phase=="Reconnect")
-                    Empty("候补席已关闭",engine.Supported && options.AutoReturn
-                        ? "赛后将自动回房，可能跳过点赞" : "下一局选人时会自动显示候补英雄");
+                else if (Engine.IsInGamePhase(engine.Phase))
+                {
+                    string hint = engine.Supported && options.AutoReturn
+                        ? "赛后将自动回房，可能跳过点赞" : "下一局选人时会自动显示候补英雄";
+                    if (IsTopmostSuppressed)
+                        hint += "\n对局中已自动取消置顶，结束后自动恢复";
+                    Empty("候补席已关闭", hint);
+                }
                 else if (!engine.Supported && (engine.Phase=="ChampSelect" || engine.Phase=="Matchmaking"))
                     Empty("当前队列未启用","仅支持海克斯大乱斗和普通大乱斗");
                 else if (engine.Phase=="None" && engine.CreatingLobby)
@@ -524,6 +866,7 @@ namespace HexSwap
             if (status!=lastStatus && !demo && engine.Error!=-5)
                 Log(engine.Error==0 ? "已连接英雄联盟客户端" : "客户端未连接，正在自动重试",engine.Error!=0);
             lastStatus=status;
+            UpdatePin();
             Describe();
             if (previousHero!=engine.Current)
             {

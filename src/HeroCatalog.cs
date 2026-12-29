@@ -22,7 +22,9 @@ namespace HexSwap
         IHeroAssets source;
         DateTime nextSummary;
         int generation;
-        bool selecting, busy;
+        bool selecting, busy, resyncNeeded;
+        int latestCurrent;
+        int[] latestBench = new int[0];
         // ID 0 denotes a metadata refresh for the whole roster.
         public Action<int> Updated = delegate {};
 
@@ -118,24 +120,35 @@ namespace HexSwap
         void Save(string name, byte[] bytes)
         {
             if (directory == null) return;
+            string temp = null;
             try
             {
                 Directory.CreateDirectory(directory);
                 string path = Path.Combine(directory,name);
                 if (File.Exists(path) && File.ReadAllBytes(path).SequenceEqual(bytes)) return;
-                File.WriteAllBytes(path+".tmp",bytes);
-                if (File.Exists(path)) File.Replace(path+".tmp",path,null);
-                else File.Move(path+".tmp",path);
+                temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                File.WriteAllBytes(temp,bytes);
+                if (File.Exists(path)) File.Replace(temp,path,null);
+                else File.Move(temp,path);
+                temp = null;
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
+            finally
+            {
+                if (temp != null)
+                {
+                    try { File.Delete(temp); }
+                    catch (Exception) { }
+                }
+            }
         }
 
-        async Task RefreshNames(int token)
+        async Task RefreshNames(IHeroAssets assets, int token)
         {
             try
             {
-                var entries = await source.Heroes();
+                var entries = await assets.Heroes();
                 if (token != generation) return;
                 if (entries == null || !entries.Any(x => x != null && x.id > 0)) return;
                 nextSummary = DateTime.UtcNow.AddHours(1);
@@ -147,11 +160,11 @@ namespace HexSwap
             catch (Exception) { /* Keep the previous catalog and retry later. */ }
         }
 
-        async Task RefreshIcon(int id, int token)
+        async Task RefreshIcon(IHeroAssets assets, int id, int token)
         {
             try
             {
-                var bytes = await source.Icon(id);
+                var bytes = await assets.Icon(id);
                 if (token != generation) return;
                 var image = Decode(bytes);
                 images[id] = image;
@@ -168,6 +181,8 @@ namespace HexSwap
         // Called on the UI dispatcher, independently of ready checks and swaps.
         public async Task Sync(IHeroAssets client, bool inSelection, int current, int[] bench)
         {
+            latestCurrent = current;
+            latestBench = bench == null ? new int[0] : (int[])bench.Clone();
             if (client != source || selecting != inSelection)
             {
                 generation++;
@@ -176,26 +191,40 @@ namespace HexSwap
                 nextFetch.Clear();
                 nextSummary = DateTime.MinValue;
             }
-            if (client == null || busy) return;
-            int token = generation;
+            if (busy)
+            {
+                resyncNeeded = client != null;
+                return;
+            }
+            if (client == null) return;
             busy = true;
             try
             {
-                var summary = Task.CompletedTask;
-                if (DateTime.UtcNow >= nextSummary)
+                do
                 {
-                    nextSummary = DateTime.UtcNow.AddSeconds(30);
-                    summary = RefreshNames(token);
+                    resyncNeeded = false;
+                    var assets = source;
+                    if (assets == null) break;
+                    int token = generation;
+                    int cur = latestCurrent;
+                    int[] curBench = latestBench;
+                    var summary = Task.CompletedTask;
+                    if (DateTime.UtcNow >= nextSummary)
+                    {
+                        nextSummary = DateTime.UtcNow.AddSeconds(30);
+                        summary = RefreshNames(assets, token);
+                    }
+                    if (selecting)
+                    {
+                        // Leave capacity on the local HTTP connection pool for gameplay requests.
+                        var ids = new[] {cur}.Concat(curBench).Where(id => id > 0 &&
+                            (!nextFetch.ContainsKey(id) || DateTime.UtcNow >= nextFetch[id])).Distinct().ToArray();
+                        for (int i=0; i<ids.Length && generation == token; i+=2)
+                            await Task.WhenAll(ids.Skip(i).Take(2).Select(id => RefreshIcon(assets, id, token)));
+                    }
+                    await summary;
                 }
-                if (selecting)
-                {
-                    // Leave capacity on the local HTTP connection pool for gameplay requests.
-                    var ids = new[] {current}.Concat(bench).Where(id => id > 0 &&
-                        (!nextFetch.ContainsKey(id) || DateTime.UtcNow >= nextFetch[id])).Distinct().ToArray();
-                    for (int i=0; i<ids.Length && generation == token; i+=2)
-                        await Task.WhenAll(ids.Skip(i).Take(2).Select(id => RefreshIcon(id,token)));
-                }
-                await summary;
+                while (resyncNeeded && source != null);
             }
             finally { busy = false; }
         }
