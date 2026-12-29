@@ -298,7 +298,7 @@ class WindowTests
         var engine=app.engine;
         var grid=(UniformGrid)w.FindName("Bench");
         var logs=(StackPanel)w.FindName("Logs");
-        long now=50000;
+        long now=Math.Max(50000, engine.NowMs()+5000);
         engine.NowMs=()=>now;
         engine.DelayAsync=(ms,ct)=>Task.Delay(System.Threading.Timeout.Infinite,ct);
         UpdateBench(app,103,222,99,157,22,64,51,202,412);
@@ -932,7 +932,7 @@ class WindowTests
                 }
 
                 // New hero 55 arrives on bench -> enters 3000ms cooldown -> clicking reserves & highlights in UI
-                long fakeNow=5000;
+                long fakeNow=Math.Max(5000, app.engine.NowMs()+5000);
                 app.engine.NowMs=() => fakeNow;
                 var reserveGate=new TaskCompletionSource<bool>();
                 app.engine.DelayAsync=async (ms,ct) => {
