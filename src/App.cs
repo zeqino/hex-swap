@@ -25,8 +25,8 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("海克斯秒换")]
 [assembly: AssemblyProduct("HexSwap")]
-[assembly: AssemblyVersion("1.8.1.0")]
-[assembly: AssemblyFileVersion("1.8.1.0")]
+[assembly: AssemblyVersion("1.8.2.0")]
+[assembly: AssemblyFileVersion("1.8.2.0")]
 
 namespace HexSwap
 {
@@ -587,20 +587,23 @@ namespace HexSwap
         internal static void ClampChildWindow(Window child, Window owner,
             double preferredWidthDip, double preferredHeightDip, double minWidthDip, double minHeightDip,
             Func<MonitorBounds[]> getMonitors, Func<PixelRect?> getOwnerRect, bool centerOnOwner,
-            Action<Window, PixelRect> applyChildRect = null)
+            Action<Window, PixelRect> applyChildRect = null, Action<double, double> onLayoutSize = null)
         {
             if (child == null) return;
             var monitors = getMonitors != null ? getMonitors() : EnumerateMonitors(owner ?? child);
             if (monitors == null || monitors.Length == 0) return;
 
+            var rawOwnerRect = getOwnerRect != null ? getOwnerRect() : ReadWindowPixelRectFor(owner);
+            PixelRect? validOwnerRect = rawOwnerRect.HasValue &&
+                !WindowPlacement.IsMinimizedCoordinate(rawOwnerRect.Value.Left, rawOwnerRect.Value.Top) &&
+                rawOwnerRect.Value.Width > 0 && rawOwnerRect.Value.Height > 0
+                ? rawOwnerRect
+                : (PixelRect?)null;
+
             PixelRect anchorRect;
             if (centerOnOwner)
             {
-                var ownerRect = getOwnerRect != null ? getOwnerRect() : ReadWindowPixelRectFor(owner);
-                if (ownerRect.HasValue && !WindowPlacement.IsMinimizedCoordinate(ownerRect.Value.Left, ownerRect.Value.Top))
-                    anchorRect = ownerRect.Value;
-                else
-                    anchorRect = monitors[0].WorkArea;
+                anchorRect = validOwnerRect.HasValue ? validOwnerRect.Value : monitors[0].WorkArea;
             }
             else
             {
@@ -608,15 +611,17 @@ namespace HexSwap
                 if (childRect.HasValue && !WindowPlacement.IsMinimizedCoordinate(childRect.Value.Left, childRect.Value.Top))
                     anchorRect = childRect.Value;
                 else
-                    anchorRect = monitors[0].WorkArea;
+                    anchorRect = validOwnerRect.HasValue ? validOwnerRect.Value : monitors[0].WorkArea;
             }
 
             MonitorBounds target;
             double unscaledW, unscaledH, scale;
             PixelRect placed;
             if (!WindowPlacement.ResolveChild(preferredWidthDip, preferredHeightDip, minWidthDip, minHeightDip,
-                anchorRect, monitors, out target, out unscaledW, out unscaledH, out scale, out placed))
+                anchorRect, validOwnerRect, monitors, out target, out unscaledW, out unscaledH, out scale, out placed))
                 return;
+
+            if (onLayoutSize != null) onLayoutSize(unscaledW, unscaledH);
 
             var content = child.Content as FrameworkElement;
             if (content != null)
@@ -842,11 +847,12 @@ namespace HexSwap
             var summary = Find<Grid>("Summary");
             summary.Margin = new Thickness(rail, 0, rail, 0);
             summary.ColumnDefinitions[0].Width = new GridLength(narrow ? 72 : 78);
-            Find<StackPanel>("SummaryInfo").Margin = narrow ? new Thickness(0, 0, 8, 0) : new Thickness(0, 0, 12, 0);
+            Find<StackPanel>("SummaryInfo").Margin = narrow ? new Thickness(0, 0, 10, 0) : new Thickness(0, 0, 14, 0);
+            bool compactCreate = compact || narrow;
             var createBtn = ButtonOf("CreateLobby");
-            createBtn.Height = compact ? 28 : 32;
-            createBtn.MinWidth = narrow ? 96 : 112;
-            createBtn.Padding = narrow ? new Thickness(10, 0, 10, 0) : new Thickness(14, 0, 14, 0);
+            createBtn.Height = compactCreate ? 30 : 34;
+            createBtn.MinWidth = narrow ? 102 : 118;
+            createBtn.Padding = narrow ? new Thickness(12, 0, 12, 0) : new Thickness(16, 0, 16, 0);
             createBtn.FontSize = narrow ? 12 : 13;
 
             Find<Grid>("BenchArea").Margin = new Thickness(rail, 0, rail, 0);
@@ -1691,7 +1697,9 @@ namespace HexSwap
             ButtonOf("Launch").Visibility = engine.Error == -1 && LaunchGame != null && !starting
                 ? Visibility.Visible : Visibility.Collapsed;
             ButtonOf("CancelReturn").Visibility = Visibility.Collapsed;
-            ButtonOf("CreateLobby").IsEnabled = engine.CanCreateLobby;
+            var createBtn = ButtonOf("CreateLobby");
+            createBtn.IsEnabled = engine.CanCreateLobby;
+            createBtn.Content = engine.CreatingLobby ? "创建中…" : "创建海克斯房";
             UpdateEmptyMark();
             var reason = Label("Reason");
             bool hasProblem = launchProblem != null;

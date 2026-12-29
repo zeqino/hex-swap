@@ -28,6 +28,12 @@
   <SolidColorBrush x:Key="ActionInk" Color="#10332E"/>
   <SolidColorBrush x:Key="LaunchHover" Color="#91F4E3"/>
   <SolidColorBrush x:Key="LaunchPressed" Color="#44CAB5"/>
+  <SolidColorBrush x:Key="PrimaryBorder" Color="#8AF3E1"/>
+  <SolidColorBrush x:Key="PrimaryHoverBorder" Color="#B2FAF0"/>
+  <SolidColorBrush x:Key="PrimaryPressedBorder" Color="#37B5A1"/>
+  <SolidColorBrush x:Key="PrimaryDisabledBg" Color="#1C2B38"/>
+  <SolidColorBrush x:Key="PrimaryDisabledBorder" Color="#314658"/>
+  <SolidColorBrush x:Key="PrimaryDisabledFg" Color="#839BB0"/>
   <Style x:Key="Action" TargetType="{x:Type p:ButtonBase}">
    <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
    <Setter Property="Cursor" Value="Hand"/>
@@ -50,6 +56,9 @@
    </Setter>
    <Setter Property="HorizontalContentAlignment" Value="Center"/>
    <Setter Property="VerticalContentAlignment" Value="Center"/>
+   <Style.Triggers>
+    <Trigger Property="IsEnabled" Value="False"><Setter Property="Cursor" Value="Arrow"/></Trigger>
+   </Style.Triggers>
   </Style>
   <Style TargetType="Button" BasedOn="{StaticResource Action}"/>
   <Style x:Key="SecondaryPill" TargetType="{x:Type p:ButtonBase}">
@@ -84,6 +93,9 @@
      </ControlTemplate>
     </Setter.Value>
    </Setter>
+   <Style.Triggers>
+    <Trigger Property="IsEnabled" Value="False"><Setter Property="Cursor" Value="Arrow"/></Trigger>
+   </Style.Triggers>
   </Style>
   <Style x:Key="DangerAction" TargetType="Button">
    <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
@@ -120,6 +132,9 @@
      </ControlTemplate>
     </Setter.Value>
    </Setter>
+   <Style.Triggers>
+    <Trigger Property="IsEnabled" Value="False"><Setter Property="Cursor" Value="Arrow"/></Trigger>
+   </Style.Triggers>
   </Style>
   <Style x:Key="MenuAction" TargetType="Button" BasedOn="{StaticResource Action}">
    <Setter Property="Height" Value="28"/>
@@ -156,30 +171,44 @@
    <Setter Property="Cursor" Value="Hand"/>
    <Setter Property="Foreground" Value="{StaticResource ActionInk}"/>
    <Setter Property="Background" Value="{StaticResource Mint}"/>
+   <Setter Property="BorderBrush" Value="{StaticResource PrimaryBorder}"/>
+   <Setter Property="BorderThickness" Value="1"/>
+   <Setter Property="HorizontalContentAlignment" Value="Center"/>
+   <Setter Property="VerticalContentAlignment" Value="Center"/>
    <Setter Property="Template">
     <Setter.Value>
      <ControlTemplate TargetType="Button">
-      <Border x:Name="Focus" BorderBrush="Transparent" BorderThickness="1" CornerRadius="6">
-       <Border x:Name="B" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}" CornerRadius="5">
-        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      <Grid>
+       <Border x:Name="B" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}" CornerRadius="6">
+        <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
        </Border>
-      </Border>
+       <Border x:Name="Focus" Margin="-2" CornerRadius="8" BorderBrush="Transparent" BorderThickness="1.5" IsHitTestVisible="False"/>
+      </Grid>
       <ControlTemplate.Triggers>
-       <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Background" Value="{StaticResource LaunchHover}"/></Trigger>
+       <Trigger Property="IsMouseOver" Value="True">
+        <Setter TargetName="B" Property="Background" Value="{StaticResource LaunchHover}"/>
+        <Setter TargetName="B" Property="BorderBrush" Value="{StaticResource PrimaryHoverBorder}"/>
+       </Trigger>
        <Trigger Property="IsKeyboardFocused" Value="True">
         <Setter TargetName="Focus" Property="BorderBrush" Value="{StaticResource Mint}"/>
-        <Setter TargetName="Focus" Property="Padding" Value="2"/>
        </Trigger>
-       <Trigger Property="IsPressed" Value="True"><Setter TargetName="B" Property="Background" Value="{StaticResource LaunchPressed}"/></Trigger>
+       <Trigger Property="IsPressed" Value="True">
+        <Setter TargetName="B" Property="Background" Value="{StaticResource LaunchPressed}"/>
+        <Setter TargetName="B" Property="BorderBrush" Value="{StaticResource PrimaryPressedBorder}"/>
+       </Trigger>
        <Trigger Property="IsEnabled" Value="False">
-        <Setter TargetName="B" Property="Background" Value="#2B4051"/>
-        <Setter Property="Foreground" Value="{StaticResource Dim}"/>
+        <Setter TargetName="B" Property="Background" Value="{StaticResource PrimaryDisabledBg}"/>
+        <Setter TargetName="B" Property="BorderBrush" Value="{StaticResource PrimaryDisabledBorder}"/>
+        <Setter Property="Foreground" Value="{StaticResource PrimaryDisabledFg}"/>
         <Setter Property="Cursor" Value="Arrow"/>
        </Trigger>
       </ControlTemplate.Triggers>
      </ControlTemplate>
     </Setter.Value>
    </Setter>
+   <Style.Triggers>
+    <Trigger Property="IsEnabled" Value="False"><Setter Property="Cursor" Value="Arrow"/></Trigger>
+   </Style.Triggers>
   </Style>
   <Style x:Key="LogText" TargetType="TextBlock">
    <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
@@ -216,10 +245,14 @@
        </Trigger>
        <Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="{StaticResource Mint}"/></Trigger>
        <Trigger Property="IsKeyboardFocused" Value="True"><Setter Property="Foreground" Value="{StaticResource Mint}"/><Setter TargetName="Focus" Property="BorderBrush" Value="{StaticResource Mint}"/></Trigger>
+       <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/><Setter Property="Cursor" Value="Arrow"/></Trigger>
       </ControlTemplate.Triggers>
      </ControlTemplate>
     </Setter.Value>
    </Setter>
+   <Style.Triggers>
+    <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/><Setter Property="Cursor" Value="Arrow"/></Trigger>
+   </Style.Triggers>
   </Style>
   <Style x:Key="HeaderIcon" TargetType="Path">
    <Setter Property="Stroke" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType={x:Type p:ButtonBase}}}"/>
@@ -342,7 +375,7 @@
       <Path x:Name="Placeholder" Stroke="#93AFC3" StrokeThickness="1.6" HorizontalAlignment="Center" VerticalAlignment="Center"
        Data="M5 20V10A9 9 0 0 1 23 10V20L17 25V16L21 12H7L11 16V25Z M14 1V8"/>
      </Grid>
-     <StackPanel x:Name="SummaryInfo" Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
+     <StackPanel x:Name="SummaryInfo" Grid.Column="1" VerticalAlignment="Center" Margin="0,0,14,0">
       <TextBlock x:Name="Current" FontSize="20" FontWeight="Bold" Text="等待选人" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="48"/>
       <TextBlock x:Name="Phase" Margin="0,2,0,0" Text="等待客户端" Foreground="{StaticResource Dim}" FontSize="12" TextTrimming="CharacterEllipsis"/>
       <Button x:Name="AutoStatusBtn" Style="{StaticResource QuietStatusAction}" Visibility="Collapsed"
@@ -359,7 +392,7 @@
       </Button>
      </StackPanel>
      <Button x:Name="CreateLobby" Grid.Column="2" Content="创建海克斯房" Style="{StaticResource PrimaryAction}"
-      Height="32" MinWidth="112" Padding="14,0" FontSize="13" FontWeight="Bold"
+      Height="34" MinWidth="118" Padding="16,0" FontSize="13" FontWeight="Bold"
       VerticalAlignment="Center" HorizontalAlignment="Right" ToolTipService.ShowOnDisabled="True"
       ToolTip="客户端已连接且空闲时可创建海克斯大乱斗房间，进房后请手动开始匹配。"/>
     </Grid>
@@ -417,13 +450,13 @@
      <TextBlock x:Name="Reason" FontSize="14" FontWeight="Bold" TextAlignment="Center" Text="正在连接客户端"
       Typography.NumeralAlignment="Tabular" AutomationProperties.LiveSetting="Polite"/>
      <TextBlock x:Name="Hint" MaxWidth="355" TextWrapping="Wrap" TextAlignment="Center" Margin="0,6,0,0" LineHeight="20" FontSize="12" Foreground="{StaticResource Dim}"/>
-     <Button x:Name="Launch" Visibility="Collapsed" HorizontalAlignment="Center" Width="152" Height="34"
-      Margin="0,12,0,0" Style="{StaticResource PrimaryAction}" FontWeight="Bold"
+     <Button x:Name="Launch" Visibility="Collapsed" HorizontalAlignment="Center" MinWidth="156" Height="34"
+      Padding="16,0" Margin="0,12,0,0" Style="{StaticResource PrimaryAction}" FontWeight="Bold"
       AutomationProperties.Name="启动英雄联盟" ToolTip="通过 WeGame 启动国服英雄联盟">
-      <StackPanel Orientation="Horizontal">
+      <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
        <Path Data="M0 0L9 6L0 12Z" VerticalAlignment="Center" Margin="0,0,9,0"
         Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType={x:Type Button}}}"/>
-       <TextBlock Text="启动英雄联盟"/>
+       <TextBlock Text="启动英雄联盟" VerticalAlignment="Center"/>
       </StackPanel>
      </Button>
      <Button x:Name="CancelReturn" Visibility="Collapsed" HorizontalAlignment="Center" Height="26"
@@ -437,7 +470,7 @@
      <Grid.RowDefinitions><RowDefinition Height="34"/><RowDefinition/></Grid.RowDefinitions>
      <Grid>
       <TextBlock Text="操作记录" FontSize="13" FontWeight="Bold" VerticalAlignment="Center"/>
-      <TextBlock x:Name="HistoryVersion" Text="v1.8.1" FontFamily="Consolas" FontSize="11"
+      <TextBlock x:Name="HistoryVersion" Text="v1.8.2" FontFamily="Consolas" FontSize="11"
        Foreground="{StaticResource Dim}" Opacity="0.7" HorizontalAlignment="Right" VerticalAlignment="Center"/>
      </Grid>
      <ScrollViewer x:Name="History" Grid.Row="1" VerticalScrollBarVisibility="Auto" Focusable="False" KeyboardNavigation.TabNavigation="Once">
@@ -545,7 +578,7 @@
        <Border x:Name="MenuDivider2" Height="1" Background="{StaticResource Divider}" Margin="4,5"/>
        <Grid x:Name="MenuFooterRow" Margin="8,2,8,2">
         <TextBlock Text="海克斯秒换" FontSize="12" Foreground="{StaticResource Dim}" VerticalAlignment="Center"/>
-        <TextBlock x:Name="MenuVersion" Text="v1.8.1" FontFamily="Consolas" FontSize="11"
+        <TextBlock x:Name="MenuVersion" Text="v1.8.2" FontFamily="Consolas" FontSize="11"
          Foreground="{StaticResource Dim}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
        </Grid>
       </StackPanel>

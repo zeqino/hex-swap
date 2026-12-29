@@ -546,20 +546,24 @@ class WindowTests
         var create=(Button)w.FindName("CreateLobby");
         flow("None");
         Check(demo.Session.phase=="None" && new ButtonAutomationPeer(create).GetName()=="创建海克斯房");
+        Check(create.ActualHeight == 34 && create.Cursor == Cursors.Hand);
         CheckHit(w,create);
         Capture(w,"create-lobby");
         app.FitWorkArea(new Size(390,378));
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Check(create.ActualHeight == 30 && create.Cursor == Cursors.Hand);
         CheckHit(w,create);
         demo.LobbyCheck=new TaskCompletionSource<bool>();
         ((IInvokeProvider)new ButtonAutomationPeer(create)).Invoke();
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-        Check(!create.IsEnabled && reason.Text.Contains("正在创建") && demo.Session.phase=="None");
+        Check(!create.IsEnabled && create.Content.ToString() == "创建中…" &&
+            create.Cursor == Cursors.Arrow && reason.Text.Contains("正在创建") && demo.Session.phase=="None");
         demo.LobbyCheck.SetResult(true);
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         Check(demo.Session.phase=="Lobby" && demo.Session.QueueId()==2400);
         await engine.Poll();
-        Check(!create.IsEnabled && reason.Text=="已在房间" && ((TextBlock)w.FindName("Phase")).Text=="海克斯大乱斗");
+        Check(!create.IsEnabled && create.Content.ToString() == "创建海克斯房" &&
+            create.Cursor == Cursors.Arrow && reason.Text=="已在房间" && ((TextBlock)w.FindName("Phase")).Text=="海克斯大乱斗");
         app.FitWorkArea(new Size(1024,768));
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         Capture(w,"created-lobby");
@@ -939,20 +943,45 @@ class WindowTests
             // P1-2: SearchFrame has mouse-over and keyboard-focus-within triggers for focus ring
             Check(panel.SearchFrame.Style != null &&
                 panel.SearchFrame.Style.Triggers.OfType<Trigger>().Any(t => t.Property == UIElement.IsKeyboardFocusWithinProperty));
-            // P1-3: Multi-monitor high-DPI child clamping adapts height on 1080p@200%
+            // P1-3 + v1.8.2: Child height constrained within regular (466x528), compact (390x378) and 1080p@200% owners
             var origMonitors = app.GetMonitors;
             var origRect = app.GetWindowPixelRect;
             var origApplyChild = app.ApplyChildPixelRect;
             try
             {
                 PixelRect placedChild = default(PixelRect);
-                app.GetMonitors = () => new[] { new MonitorBounds(new PixelRect(0, 0, 1920, 1000), 192, 192) };
-                app.GetWindowPixelRect = () => new PixelRect(1200, 400, 1900, 960);
+                var mon100 = new[] { new MonitorBounds(new PixelRect(0, 0, 1920, 1040), 96, 96) };
+                app.GetMonitors = () => mon100;
                 app.ApplyChildPixelRect = (child, rect) => placedChild = rect;
+
+                // Regular 466x528 owner: WishlistWindow sits cleanly inside owner vertical & horizontal edges
+                var regOwner = new PixelRect(400, 200, 866, 728);
+                app.GetWindowPixelRect = () => regOwner;
+                panel.ClampToMonitor(true);
+                Check(panel.Height == 460 && panel.Height < regOwner.Height &&
+                    placedChild.Top >= regOwner.Top && placedChild.Bottom <= regOwner.Bottom &&
+                    placedChild.Left >= regOwner.Left && placedChild.Right <= regOwner.Right &&
+                    panel.SearchScroll.MaxHeight == 120);
+
+                // Compact 390x378 owner: WishlistWindow shrinks to 374x362, never protruding above/below owner
+                var cmpOwner = new PixelRect(400, 200, 790, 578);
+                app.GetWindowPixelRect = () => cmpOwner;
+                panel.ClampToMonitor(true);
+                panel.UpdateLayout();
+                Check(panel.Height == 362 && panel.Height <= cmpOwner.Height &&
+                    panel.Width == 374 && panel.Width <= cmpOwner.Width &&
+                    placedChild.Top >= cmpOwner.Top && placedChild.Bottom <= cmpOwner.Bottom &&
+                    placedChild.Left >= cmpOwner.Left && placedChild.Right <= cmpOwner.Right &&
+                    panel.SearchScroll.MaxHeight == 80 && panel.WishlistScroll.ActualHeight > 0);
+
+                // Multi-monitor high-DPI 1080p@200%: stays within realistic 466x500 DIP (932x1000 px) owner & work area
+                var owner200 = new PixelRect(988, 0, 1920, 1000);
+                app.GetMonitors = () => new[] { new MonitorBounds(new PixelRect(0, 0, 1920, 1000), 192, 192) };
+                app.GetWindowPixelRect = () => owner200;
                 panel.ClampToMonitor(true);
                 Check(panel.Height <= 484 && panel.Height >= 340 &&
-                    placedChild.Left >= 0 && placedChild.Top >= 0 &&
-                    placedChild.Right <= 1920 && placedChild.Bottom <= 1000 &&
+                    placedChild.Left >= owner200.Left && placedChild.Right <= owner200.Right &&
+                    placedChild.Top >= owner200.Top && placedChild.Bottom <= owner200.Bottom &&
                     placedChild.Height == (int)Math.Round(panel.Height * 2.0));
             }
             finally
@@ -1319,7 +1348,7 @@ class WindowTests
 
             var openedUrls = new System.Collections.Generic.List<string>();
             int exitCalls = 0;
-            var fake = new FakeUpdater(new Version(1, 8, 1, 0));
+            var fake = new FakeUpdater(new Version(1, 8, 2, 0));
             app.UpdaterClient = fake;
             app.OpenBrowser = url => openedUrls.Add(url);
             app.RequestAppExit = () => exitCalls++;
@@ -1401,7 +1430,7 @@ class WindowTests
             app.UpToDateAutoDismissMs = 150;
             await app.CheckForUpdatesAsync(true);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            Check(banner.Visibility == Visibility.Visible && statusText.Text.Contains("已是最新版 v1.8.1") &&
+            Check(banner.Visibility == Visibility.Visible && statusText.Text.Contains("已是最新版 v1.8.2") &&
                 nowBtn.Visibility == Visibility.Collapsed);
             var dismissSw = System.Diagnostics.Stopwatch.StartNew();
             while (banner.Visibility != Visibility.Collapsed && dismissSw.ElapsedMilliseconds < 1500)
@@ -1505,7 +1534,7 @@ class WindowTests
                 await loadedFail.Task;
 
                 var failUrls = new System.Collections.Generic.List<string>();
-                var fakeFail = new FakeUpdater(new Version(1, 8, 1, 0));
+                var fakeFail = new FakeUpdater(new Version(1, 8, 2, 0));
                 fakeFail.OnCheck = ct => Task.FromResult(new UpdateCheckResult
                 {
                     Status = UpdateCheckStatus.UpdateAvailable,
@@ -1600,7 +1629,38 @@ class WindowTests
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         var help = app.HelpPanel;
         Check(help != null && help.IsVisible && !app.IsMoreMenuOpen && help.Background == field &&
-            help.VersionBadge.Text == "v1.8.1" && help.BodyScroll != null);
+            help.VersionBadge.Text == "v1.8.2" && help.BodyScroll != null);
+
+        // v1.8.2: HelpWindow also stays inside regular (466x528) and compact (390x378) owner heights
+        var origMonitors = app.GetMonitors;
+        var origRect = app.GetWindowPixelRect;
+        var origApplyChild = app.ApplyChildPixelRect;
+        try
+        {
+            PixelRect placedHelp = default(PixelRect);
+            app.GetMonitors = () => new[] { new MonitorBounds(new PixelRect(0, 0, 1920, 1040), 96, 96) };
+            app.ApplyChildPixelRect = (child, rect) => placedHelp = rect;
+
+            var regOwner = new PixelRect(400, 200, 866, 728);
+            app.GetWindowPixelRect = () => regOwner;
+            help.ClampToMonitor(true);
+            Check(help.Height == 460 && placedHelp.Top >= regOwner.Top && placedHelp.Bottom <= regOwner.Bottom &&
+                placedHelp.Left >= regOwner.Left && placedHelp.Right <= regOwner.Right);
+
+            var cmpOwner = new PixelRect(400, 200, 790, 578);
+            app.GetWindowPixelRect = () => cmpOwner;
+            help.ClampToMonitor(true);
+            Check(help.Height == 362 && help.Width == 374 &&
+                placedHelp.Top >= cmpOwner.Top && placedHelp.Bottom <= cmpOwner.Bottom &&
+                placedHelp.Left >= cmpOwner.Left && placedHelp.Right <= cmpOwner.Right);
+        }
+        finally
+        {
+            app.GetMonitors = origMonitors;
+            app.GetWindowPixelRect = origRect;
+            app.ApplyChildPixelRect = origApplyChild;
+        }
+
         help.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(help), 0, Key.Escape)
             { RoutedEvent = UIElement.PreviewKeyDownEvent });
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
@@ -1614,7 +1674,132 @@ class WindowTests
         app.HelpPanel.Close();
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
 
-        Console.WriteLine("PASS dark HelpWindow, Danger error logs, LiveSetting, FocusVisualStyle=null & F1/Esc shortcuts");
+        Console.WriteLine("PASS dark HelpWindow (with owner height clamp), Danger error logs, LiveSetting, FocusVisualStyle=null & F1/Esc shortcuts");
+    }
+
+    static void CheckInteractiveCursor(Control control, string label)
+    {
+        if (control == null) throw new Exception("Missing control for cursor check: " + label);
+        bool original = control.IsEnabled;
+        try
+        {
+            control.IsEnabled = true;
+            if (control.Cursor != Cursors.Hand)
+                throw new Exception("Expected Hand cursor when enabled on " + label + ", got " + control.Cursor);
+            control.IsEnabled = false;
+            if (control.Cursor != Cursors.Arrow)
+                throw new Exception("Expected Arrow cursor when disabled on " + label + ", got " + control.Cursor);
+        }
+        finally
+        {
+            control.IsEnabled = original;
+        }
+    }
+
+    static async Task TestCursorConsistency(App app, Preview demo)
+    {
+        var w = app.window;
+        var engine = app.engine;
+        var grid = (UniformGrid)w.FindName("Bench");
+
+        // 1. All main window buttons & switches
+        string[] mainControls =
+        {
+            "CreateLobby", "Launch", "WishlistBtn", "MoreBtn", "Pin", "Minimize", "Exit",
+            "AutoStatusBtn", "CancelReturn", "ResumeWishlist",
+            "UpdateBadgeBtn", "UpdateNowBtn", "UpdateNotesBtn", "IgnoreUpdateBtn", "CancelUpdateBtn", "CloseUpdateBtn",
+            "CheckUpdateBtn", "Help",
+            "DelaySwap", "AutoAccept", "AutoReturn", "CheckUpdates"
+        };
+        foreach (string name in mainControls)
+            CheckInteractiveCursor((Control)w.FindName(name), "Main." + name);
+
+        // 2. Non-interactive static labels & TextBoxes must not display Hand cursor
+        Check(((TextBlock)w.FindName("Current")).Cursor != Cursors.Hand);
+        Check(((TextBlock)w.FindName("Phase")).Cursor != Cursors.Hand);
+        Check(((TextBlock)w.FindName("Tip")).Cursor != Cursors.Hand);
+        Check(((TextBox)w.FindName("DelayMin")).Cursor != Cursors.Hand);
+        Check(((TextBox)w.FindName("DelayMax")).Cursor != Cursors.Hand);
+
+        // 3. Bench hero buttons: enabled -> Hand, disabled (throttled/pending) -> Arrow
+        demo.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = Flow.MayhemQueue } } };
+        demo.Heroes = new[] { 103, 81, 222 };
+        engine.Error = 0;
+        engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow, Flow = demo.Session });
+        await engine.Poll();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Check(grid.Children.Count >= 2);
+        CheckInteractiveCursor((Button)grid.Children[0], "BenchHero[0]");
+
+        // 4. WishlistWindow controls: switch, buttons, search add ("添加" Hand vs "已在 #1" Arrow), reorder buttons
+        app.options.Wishlist = new[] { 81, 222 };
+        var panel = app.OpenWishlistWindow();
+        try
+        {
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            CheckInteractiveCursor(panel.AutoToggle, "Wishlist.AutoToggle");
+            CheckInteractiveCursor(panel.CloseButton, "Wishlist.CloseButton");
+            CheckInteractiveCursor(panel.BrowseButton, "Wishlist.BrowseButton");
+            CheckInteractiveCursor(panel.ClearSearchButton, "Wishlist.ClearSearchButton");
+            CheckInteractiveCursor(panel.ClearAllButton, "Wishlist.ClearAllButton");
+            CheckInteractiveCursor(panel.ResumeButton, "Wishlist.ResumeButton");
+            Check(panel.SearchBox.Cursor != Cursors.Hand);
+
+            panel.SearchBox.Text = "103";
+            panel.FlushSearchNow();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var addEnabled = panel.SearchResultsPanel.Children.OfType<Border>()
+                .Select(b => ((Grid)b.Child).Children.OfType<Button>().Single())
+                .First(btn => btn.IsEnabled);
+            Check(addEnabled.Cursor == Cursors.Hand);
+
+            panel.SearchBox.Text = "81";
+            panel.FlushSearchNow();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var addListed = panel.SearchResultsPanel.Children.OfType<Border>()
+                .Select(b => ((Grid)b.Child).Children.OfType<Button>().Single())
+                .First(btn => !btn.IsEnabled);
+            Check(addListed.Cursor == Cursors.Arrow);
+
+            string name81 = app.heroes.Name(81);
+            string name222 = app.heroes.Name(222);
+            var top1 = FindButtonByAutomationName(panel.WishlistItemsPanel, "置顶" + name81);
+            var up1 = FindButtonByAutomationName(panel.WishlistItemsPanel, "上移" + name81);
+            var down1 = FindButtonByAutomationName(panel.WishlistItemsPanel, "下移" + name81);
+            var del1 = FindButtonByAutomationName(panel.WishlistItemsPanel, "删除" + name81);
+            var top2 = FindButtonByAutomationName(panel.WishlistItemsPanel, "置顶" + name222);
+            var down2 = FindButtonByAutomationName(panel.WishlistItemsPanel, "下移" + name222);
+            Check(!top1.IsEnabled && top1.Cursor == Cursors.Arrow &&
+                !up1.IsEnabled && up1.Cursor == Cursors.Arrow &&
+                down1.IsEnabled && down1.Cursor == Cursors.Hand &&
+                del1.IsEnabled && del1.Cursor == Cursors.Hand &&
+                top2.IsEnabled && top2.Cursor == Cursors.Hand &&
+                !down2.IsEnabled && down2.Cursor == Cursors.Arrow);
+            CheckInteractiveCursor(del1, "Wishlist.DeleteButton");
+        }
+        finally
+        {
+            panel.Close();
+            app.options.Wishlist = new int[0];
+            engine.UpdateWishlist();
+        }
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+        // 5. HelpWindow controls
+        var help = app.OpenHelpWindow();
+        try
+        {
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            CheckInteractiveCursor(help.CloseTitleButton, "Help.CloseTitleButton");
+            CheckInteractiveCursor(help.CloseFooterButton, "Help.CloseFooterButton");
+        }
+        finally
+        {
+            help.Close();
+        }
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+        Console.WriteLine("PASS hover cursor consistency: all enabled interactive controls use Hand, disabled fall back to Arrow, inputs/labels stay default");
     }
 
     [STAThread]
@@ -1862,6 +2047,7 @@ class WindowTests
                 await TestPollingFallbackIndicator(app);
                 await TestUpdaterUiAndFlows(app);
                 await TestHelpWindowAndA11y(app);
+                await TestCursorConsistency(app, demo);
                 TestSmartTopmost(app,demo);
                 await TestWindowPositionMemory();
                 app.engine.Error=-3;

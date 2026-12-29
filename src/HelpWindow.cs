@@ -13,7 +13,7 @@ namespace HexSwap
     internal sealed class HelpWindow : Window
     {
         internal const double PreferredWidthDip = 446.0;
-        internal const double PreferredHeightDip = 516.0;
+        internal const double PreferredHeightDip = 460.0;
         internal const double MinWidthDip = 360.0;
         internal const double MinHeightDip = 330.0;
 
@@ -35,8 +35,15 @@ namespace HexSwap
         readonly Func<PixelRect?> getOwnerRect;
         readonly Func<Action<Window, PixelRect>> getApplyChildRect;
         internal readonly ScrollViewer BodyScroll;
+        internal readonly Button CloseTitleButton;
         internal readonly Button CloseFooterButton;
         internal readonly TextBlock VersionBadge;
+
+        readonly RowDefinition titleRow;
+        readonly RowDefinition footerRow;
+        readonly Grid titleBar;
+        readonly StackPanel contentStack;
+        readonly Border footerBorder;
 
         Brush BrushOf(string key, Brush fallback)
         {
@@ -78,12 +85,14 @@ namespace HexSwap
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
 
             var root = new Grid();
-            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(42) });
+            titleRow = new RowDefinition { Height = new GridLength(42) };
+            footerRow = new RowDefinition { Height = new GridLength(44) };
+            root.RowDefinitions.Add(titleRow);
             root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(44) });
+            root.RowDefinitions.Add(footerRow);
 
             // Row 0: Title bar
-            var titleBar = new Grid
+            titleBar = new Grid
             {
                 Name = "HelpTitleBar",
                 Background = Brushes.Transparent,
@@ -101,7 +110,7 @@ namespace HexSwap
             VersionBadge = new TextBlock
             {
                 Name = "HelpVersion",
-                Text = String.IsNullOrWhiteSpace(versionTag) ? "v1.8.1" : versionTag,
+                Text = String.IsNullOrWhiteSpace(versionTag) ? "v1.8.2" : versionTag,
                 FontFamily = MonoFont,
                 FontSize = 11,
                 Foreground = dim,
@@ -111,7 +120,7 @@ namespace HexSwap
             titleLeft.Children.Add(VersionBadge);
             titleBar.Children.Add(titleLeft);
 
-            var closeBtn = new Button
+            CloseTitleButton = new Button
             {
                 Name = "HelpClose",
                 Width = 36,
@@ -124,9 +133,9 @@ namespace HexSwap
                     Data = Geometry.Parse("M0 0L10 10M0 10L10 0")
                 }
             };
-            AutomationProperties.SetName(closeBtn, "关闭使用说明");
-            closeBtn.Click += delegate { Close(); };
-            titleBar.Children.Add(closeBtn);
+            AutomationProperties.SetName(CloseTitleButton, "关闭使用说明");
+            CloseTitleButton.Click += delegate { Close(); };
+            titleBar.Children.Add(CloseTitleButton);
             titleBar.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 if (e.ButtonState == MouseButtonState.Pressed && Mouse.LeftButton == MouseButtonState.Pressed)
@@ -146,7 +155,7 @@ namespace HexSwap
                 BorderThickness = new Thickness(0, 1, 0, 1),
                 Background = field
             };
-            var contentStack = new StackPanel { Margin = new Thickness(18, 14, 14, 16) };
+            contentStack = new StackPanel { Margin = new Thickness(18, 14, 14, 16) };
 
             AddSection(contentStack, "快速换人与延迟预约", mint, new[]
             {
@@ -207,7 +216,7 @@ namespace HexSwap
             root.Children.Add(bodyHost);
 
             // Row 2: Footer
-            var footer = new Border
+            footerBorder = new Border
             {
                 Background = FooterBrush,
                 Padding = new Thickness(18, 0, 16, 0)
@@ -234,9 +243,9 @@ namespace HexSwap
             AutomationProperties.SetName(CloseFooterButton, "关闭使用说明窗口");
             CloseFooterButton.Click += delegate { Close(); };
             footerGrid.Children.Add(CloseFooterButton);
-            footer.Child = footerGrid;
-            Grid.SetRow(footer, 2);
-            root.Children.Add(footer);
+            footerBorder.Child = footerGrid;
+            Grid.SetRow(footerBorder, 2);
+            root.Children.Add(footerBorder);
 
             Content = new Border
             {
@@ -297,11 +306,26 @@ namespace HexSwap
             }
         }
 
+        void ApplyResponsiveLayout(double unscaledWidth, double unscaledHeight)
+        {
+            bool compact = unscaledHeight < 420.0;
+            bool narrow = unscaledWidth < 400.0;
+            double rail = narrow ? 14.0 : 18.0;
+
+            titleRow.Height = new GridLength(compact ? 38.0 : 42.0);
+            footerRow.Height = new GridLength(compact ? 40.0 : 44.0);
+            titleBar.Margin = new Thickness(rail, 0, narrow ? 4.0 : 6.0, 0);
+            contentStack.Margin = compact
+                ? new Thickness(rail, 10, 12, 12)
+                : new Thickness(rail, 14, 14, 16);
+            footerBorder.Padding = new Thickness(rail, 0, narrow ? 12.0 : 16.0, 0);
+        }
+
         internal void ClampToMonitor(bool centerOnOwner)
         {
             App.ClampChildWindow(this, ownerWindow, PreferredWidthDip, PreferredHeightDip,
                 MinWidthDip, MinHeightDip, getMonitors, getOwnerRect, centerOnOwner,
-                getApplyChildRect != null ? getApplyChildRect() : null);
+                getApplyChildRect != null ? getApplyChildRect() : null, ApplyResponsiveLayout);
         }
     }
 }
