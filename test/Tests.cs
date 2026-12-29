@@ -111,8 +111,13 @@ class Tests : Demo
             Buffer.BlockCopy(item.Item1, 0, buffer.Array, buffer.Offset, item.Item1.Length);
             return Task.FromResult(new WebSocketReceiveResult(item.Item1.Length, item.Item2, item.Item3));
         }
+        public int SendCount;
+        public int HangSendOnCall = -1;
         public override Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken)
         {
+            SendCount++;
+            if (HangSendOnCall == SendCount)
+                return Task.Delay(Timeout.Infinite, cancellationToken);
             return Task.FromResult(0);
         }
     }
@@ -199,6 +204,11 @@ class Tests : Demo
             GameLauncher.ParseWeGamePath(exe + " --other") == null &&
             GameLauncher.ParseWeGamePath(@"C:\Other\notwegame.exe") == null &&
             GameLauncher.BuildStartInfo(null, null) == null, "reject unknown executables and registry arguments");
+        Assert(GameLauncher.NormalizeInstallRoot(@"C:\") == @"C:\" &&
+            GameLauncher.NormalizeInstallRoot(@"C:\\\") == @"C:\" &&
+            GameLauncher.NormalizeInstallRoot(@"D:\Games\LOL\") == @"D:\Games\LOL" &&
+            GameLauncher.NormalizeInstallRoot(@"relative\path") == null,
+            "NormalizeInstallRoot preserves drive root backslash without creating drive-relative paths");
         string root = Path.Combine(Path.GetTempPath(), "英雄联盟 (26) " + Guid.NewGuid().ToString("N"));
         string folder = Path.Combine(root, "LeagueClient");
         string stub = Path.Combine(folder, "LeagueClient.exe");
@@ -490,6 +500,7 @@ class Tests : Demo
             now += 1000;
             lastPick.completed = true;
             update(5);
+            for (int i = 0; i < 100 && waits.Count == 0; i++) await Task.Delay(5);
             Assert(app.Bench.All(id => app.CooldownRemainingMs(id) == 3000) &&
                 waits.Single() == 3175 && swaps == 0, "complete finalization snapshot starts shared 3s cooldown plus one configured delay");
             now += 800;
@@ -739,6 +750,7 @@ class Tests : Demo
             now += 1150;
             roster.timer.phase = "FINALIZATION";
             engine.HandleEvent(new ClientEvent { Kind = EventKind.Select, Select = roster });
+            for (int i = 0; i < 100 && client.swaps == 0; i++) await Task.Delay(5);
             Assert(client.swaps == 1 && now == 4274 && !engine.ReservedDelayMs.HasValue,
                 "editing settings preserves the original plan and clears it when sent");
             now += 97;
@@ -1149,6 +1161,445 @@ class Tests : Demo
         }
     }
 
+    sealed class ConflictClient : Demo
+    {
+        public int SelectCalls;
+        public int SwapCode;
+        public TaskCompletionSource<bool> SwapGate;
+        public override Task<Selection> Select()
+        {
+            SelectCalls++;
+            return base.Select();
+        }
+        public override async Task Swap(int id)
+        {
+            if (SwapGate != null) await SwapGate.Task;
+            if (SwapCode != 0) throw new ClientError(SwapCode);
+            await base.Swap(id);
+        }
+    }
+
+    static async Task TestPendingSwapWsEventsAndConflictRecovery()
+    {
+        // 1. 409 conflict while WS Select arrives -> applies deferred snapshot and starts 3s cooldown without extra Select()
+        var client = new ConflictClient { Heroes = new[] { 103, 81 }, SwapCode = 409 };
+        var prefs = new Options { DelaySwap = true, DelayMinMs = 0, DelayMaxMs = 0 };
+        long now = 10000;
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.NowMs = () => now;
+            await app.Poll();
+            now += 3000;
+            int selectsBefore = client.SelectCalls;
+            client.SwapGate = new TaskCompletionSource<bool>();
+            var swap = app.Swap(81);
+            Assert(app.Pending == 81, "H-1: swap is pending");
+
+            // Teammate takes 81 and puts 222 on bench via WS during our in-flight Swap(81)
+            app.HandleEvent(new ClientEvent {
+                Kind = EventKind.Select,
+                Select = new Selection {
+                    localPlayerCellId = 2, benchEnabled = true,
+                    timer = new SelectionTimer { phase = "FINALIZATION" },
+                    myTeam = new[] { 1, 2, 103, 3, 4 }.Select((cid, cell) => new Champion { cellId = cell, championId = cid }).ToArray(),
+                    benchChampions = new[] { new Champion { championId = 222 } }
+                }
+            });
+            // Still pending -> roster hasn't jumped mid-swap yet
+            Assert(app.Pending == 81 && app.Bench.SequenceEqual(new[] { 81 }), "H-1: deferred Select waits until Pending clears");
+
+            client.SwapGate.SetResult(true);
+            Assert(!await swap && app.Pending == 0, "H-1: 409 swap returns false");
+            Assert(app.Bench.SequenceEqual(new[] { 222 }) && app.CooldownRemainingMs(222) == 3000,
+                "H-1: deferred WS Select applied in finally and starts 3s cooldown on new hero");
+            Assert(client.SelectCalls == selectsBefore, "H-1: no redundant Select() when WS update arrived during swap");
+
+            // 2. 409 conflict while WS Select Deleted arrives -> clears roster in finally
+            now += 3000;
+            client.SwapGate = new TaskCompletionSource<bool>();
+            swap = app.Swap(222);
+            app.HandleEvent(new ClientEvent { Kind = EventKind.Select, Deleted = true });
+            client.SwapGate.SetResult(true);
+            Assert(!await swap && app.Pending == 0 && app.Current == 0 && app.Bench.Length == 0,
+                "H-1: deferred WS Select Deleted clears roster in finally");
+
+            // 3. 409 conflict with NO WS update during swap -> triggers async client.Select() recovery
+            client.Heroes = new[] { 103, 81 };
+            await app.Poll();
+            now += 3000;
+            selectsBefore = client.SelectCalls;
+            client.SwapGate = new TaskCompletionSource<bool>();
+            swap = app.Swap(81);
+            // Server state changed (teammate took 81 and dropped 64) without sending WS event
+            client.Heroes = new[] { 103, 64 };
+            client.SwapGate.SetResult(true);
+            Assert(!await swap && app.Pending == 0, "H-1: 409 swap without WS event returns false");
+            for (int i = 0; i < 40 && !app.Bench.SequenceEqual(new[] { 64 }); i++) await Task.Delay(5);
+            Assert(client.SelectCalls == selectsBefore + 1 && app.Bench.SequenceEqual(new[] { 64 }) &&
+                app.CooldownRemainingMs(64) == 3000,
+                "H-1: failed swap without WS update triggers async Select() recovery");
+        }
+    }
+
+    static async Task TestDisposeDuringDiscovery()
+    {
+        // Case 1: discover throws ClientError(-1) after Dispose() -> Run() must not touch disposed stopCts.Token
+        var entered = new TaskCompletionSource<bool>();
+        var release = new TaskCompletionSource<bool>();
+        var prefs = new Options { AutoAccept = false };
+        var engine = new Engine(() => {
+            entered.TrySetResult(true);
+            release.Task.GetAwaiter().GetResult();
+            throw new ClientError(-1);
+        }, prefs);
+        var runTask = engine.Run();
+        await entered.Task;
+        engine.Dispose();
+        release.SetResult(true);
+        await runTask;
+        Assert(true, "H-2: Dispose during failing discovery exits Run() without ObjectDisposedException");
+
+        // Case 2: discover returns a client after Dispose() -> disposes client and exits cleanly
+        entered = new TaskCompletionSource<bool>();
+        release = new TaskCompletionSource<bool>();
+        bool returnedClientDisposed = false;
+        var engine2 = new Engine(() => {
+            entered.TrySetResult(true);
+            release.Task.GetAwaiter().GetResult();
+            return new DisposableClient(() => returnedClientDisposed = true);
+        }, prefs);
+        var runTask2 = engine2.Run();
+        await entered.Task;
+        engine2.Dispose();
+        release.SetResult(true);
+        await runTask2;
+        Assert(returnedClientDisposed, "H-2: Dispose during succeeding discovery disposes client and exits cleanly");
+    }
+
+    sealed class DisposableClient : IClient
+    {
+        readonly Demo inner = new Demo();
+        readonly Action onDispose;
+        public DisposableClient(Action onDispose) { this.onDispose = onDispose; }
+        public Task<Flow> GameFlow() { return inner.GameFlow(); }
+        public Task<bool> CanCreateLobby() { return inner.CanCreateLobby(); }
+        public Task CreateMayhemLobby() { return inner.CreateMayhemLobby(); }
+        public Task<Selection> Select() { return inner.Select(); }
+        public Task<ReadyCheck> Ready() { return inner.Ready(); }
+        public Task Accept() { return inner.Accept(); }
+        public Task PlayAgain() { return inner.PlayAgain(); }
+        public Task Swap(int id) { return inner.Swap(id); }
+        public void Dispose() { onDispose(); }
+    }
+
+    static async Task TestReservationRespectsSwapThrottle()
+    {
+        var client = new Tests { Heroes = new[] { 103, 81, 222 } };
+        var prefs = new Options { AutoAccept = false, DelaySwap = true, DelayMinMs = 150, DelayMaxMs = 150 };
+        long now = 10000;
+        var delays = new List<int>();
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.NowMs = () => now;
+            app.DelayAsync = (ms, ct) => { delays.Add(ms); now += ms; return Task.FromResult(0); };
+
+            await app.Poll();
+            // Hero 81 becomes ready at 13000. Wait until 13000.
+            now = 13000;
+            // New hero 99 enters at 10600 -> wait: let's add hero 99 at 12600 so its deadline is 15600
+            client.Heroes = new[] { 103, 81, 222 };
+            now = 15000;
+            // Add hero 99 at 12600? Let's just add hero 99 at 15000 (deadline 18000), then advance to 17400 (600ms left),
+            // swap ready hero 81 at 17400 (throttle until 18400), then at 17600 (800ms throttle, 400ms cooldown) reserve 99!
+            client.Heroes = new[] { 103, 81, 222, 99 };
+            await app.Poll(); // 99 deadline = 18000
+            now = 17400;
+            Assert(await app.Swap(81) && client.swaps == 1, "M-1: initial swap sets throttle until 18400");
+            now = 17600; // 400ms cooldown on 99 (+150ms = 18150), but throttle is until 18400 (800ms remaining)
+            delays.Clear();
+            Assert(await app.Swap(99) && client.swaps == 2 && app.Current == 99 && delays.Single() == 800,
+                "M-1: reservation extends wait to swap throttle deadline instead of failing with throttle error");
+
+            // Verify longer cooldown+extra still dominates when > throttle
+            now = 20000;
+            client.Heroes = new[] { 99, 81, 222, 103, 55 };
+            await app.Poll(); // 55 deadline = 23000
+            Assert(await app.Swap(81) && client.swaps == 3, "M-1: swap sets throttle until 21000");
+            delays.Clear();
+            Assert(await app.Swap(55) && client.swaps == 4 && app.Current == 55 && delays.Single() == 3150,
+                "M-1: reservation keeps cooldown+extra when later than throttle deadline");
+        }
+    }
+
+    sealed class RaceEventClient : Demo, IEventClient
+    {
+        public FakeEventStream Stream;
+        public List<ClientEvent> BufferedBeforeReturn = new List<ClientEvent>();
+        public Action OnFirstGameFlow;
+        public int FlowCalls;
+
+        public override Task<Flow> GameFlow()
+        {
+            FlowCalls++;
+            if (FlowCalls == 1 && OnFirstGameFlow != null) OnFirstGameFlow();
+            return base.GameFlow();
+        }
+
+        public Task<IClientEventStream> OpenEvents(CancellationToken token)
+        {
+            Stream = new FakeEventStream();
+            foreach (var ev in BufferedBeforeReturn) Stream.Push(ev);
+            return Task.FromResult<IClientEventStream>(Stream);
+        }
+    }
+
+    static async Task TestWsInitialPollNonBlockingAndStaleEventProtection()
+    {
+        // 1. Initial Poll in ReadyCheck with AutoAccept=true must NOT block WS event loop
+        var client = new RaceEventClient();
+        client.Session = new Flow { phase = "ReadyCheck", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        var prefs = new Options { AutoAccept = true, AutoReturn = true };
+        var delayGate = new TaskCompletionSource<bool>();
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.DelayAsync = (ms, ct) => {
+                var tcs = new TaskCompletionSource<bool>();
+                ct.Register(() => tcs.TrySetCanceled());
+                delayGate.Task.ContinueWith(_ => tcs.TrySetResult(true));
+                return tcs.Task;
+            };
+            var runTask = app.Run();
+            for (int i = 0; i < 40 && !app.Accepting; i++) await Task.Delay(10);
+            Assert(app.UsingEvents && app.Accepting && app.Phase == "ReadyCheck",
+                "M-3: WS connected and auto-accept started without blocking");
+
+            // Push ChampSelect via WS while auto-accept delay is still blocked!
+            client.Stream.Push(new ClientEvent {
+                Kind = EventKind.Flow,
+                Flow = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } }
+            });
+            for (int i = 0; i < 40 && app.Phase != "ChampSelect"; i++) await Task.Delay(10);
+            Assert(app.Phase == "ChampSelect" && !app.Accepting,
+                "M-3: WS event consumed immediately while initial auto-accept delay was active");
+            app.Dispose();
+            await runTask;
+        }
+
+        // 2. Stale WS event buffered before initial HTTP snapshot must NOT roll back newer snapshot
+        var client2 = new RaceEventClient();
+        client2.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        client2.BufferedBeforeReturn.Add(new ClientEvent {
+            Kind = EventKind.Flow,
+            Flow = new Flow { phase = "Lobby", gameData = new GameData { queue = new QueueInfo { id = 2400 } } }
+        });
+        using (var app = new Engine(() => client2, new Options { AutoAccept = false }))
+        {
+            var runTask = app.Run();
+            for (int i = 0; i < 40 && (!app.UsingEvents || app.Current != 103); i++) await Task.Delay(10);
+            await Task.Delay(30);
+            Assert(app.Phase == "ChampSelect" && app.Current == 103 && client2.FlowCalls == 1,
+                "M-3: stale WS event buffered before initial Poll does not roll back ChampSelect");
+            app.Dispose();
+            await runTask;
+        }
+
+        // 3. Stale WS event arriving DURING initial HTTP snapshot triggers reconciliation and preserves latest state
+        var client3 = new RaceEventClient();
+        client3.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        client3.OnFirstGameFlow = () => {
+            client3.Stream.Push(new ClientEvent {
+                Kind = EventKind.Flow,
+                Flow = new Flow { phase = "Lobby", gameData = new GameData { queue = new QueueInfo { id = 2400 } } }
+            });
+        };
+        using (var app = new Engine(() => client3, new Options { AutoAccept = false }))
+        {
+            var runTask = app.Run();
+            for (int i = 0; i < 40 && client3.FlowCalls < 2; i++) await Task.Delay(10);
+            await Task.Delay(30);
+            Assert(app.Phase == "ChampSelect" && app.Current == 103 && client3.FlowCalls == 2,
+                "M-3: WS event arriving during initial Poll reconciles to authoritative HTTP state");
+            app.Dispose();
+            await runTask;
+        }
+    }
+
+    sealed class Transient404Client : Demo, IDisposable
+    {
+        public bool Select404, Ready404, Flow503;
+        public bool Disposed;
+        public int Creates;
+        public TaskCompletionSource<bool> LobbyGate;
+
+        public override Task<Flow> GameFlow()
+        {
+            if (Flow503) throw new ClientError(503);
+            return base.GameFlow();
+        }
+        public override Task<Selection> Select()
+        {
+            if (Select404) throw new ClientError(404);
+            return base.Select();
+        }
+        public override Task<ReadyCheck> Ready()
+        {
+            if (Ready404) throw new ClientError(404);
+            return base.Ready();
+        }
+        public override Task<bool> CanCreateLobby()
+        {
+            return LobbyGate == null ? base.CanCreateLobby() : LobbyGate.Task;
+        }
+        public override Task CreateMayhemLobby()
+        {
+            Creates++;
+            return base.CreateMayhemLobby();
+        }
+        void IDisposable.Dispose() { Disposed = true; }
+    }
+
+    static async Task TestTransient404AndLobbyCheckInvalidation()
+    {
+        var client = new Transient404Client { Select404 = true };
+        client.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        using (var app = new Engine(() => client, new Options { AutoAccept = true }))
+        {
+            await app.Poll();
+            Assert(app.Error == 0 && app.Phase == "ChampSelect" && !app.CanCreateLobby &&
+                app.Current == 0 && app.Bench.Length == 0 && !client.Disposed,
+                "M-4: transient Select() 404 keeps ChampSelect phase and does not enable CreateLobby");
+
+            client.Select404 = false;
+            client.Ready404 = true;
+            client.Session.phase = "ReadyCheck";
+            await app.Poll();
+            Assert(app.Error == 0 && app.Phase == "ReadyCheck" && !app.CanCreateLobby && !client.Disposed,
+                "M-4: transient Ready() 404 keeps ReadyCheck phase and does not disconnect");
+
+            // Exception resetting phase increments lobbyCheck, invalidating in-flight CreateMayhemLobby
+            client.Ready404 = false;
+            client.Session.phase = "None";
+            await app.Poll();
+            Assert(app.CanCreateLobby, "M-4: idle client allows lobby creation");
+            client.LobbyGate = new TaskCompletionSource<bool>();
+            var createTask = app.CreateMayhemLobby();
+            client.Flow503 = true;
+            await app.Poll();
+            Assert(app.Error == 503 && app.Phase == "", "M-4: 503 resets phase");
+            client.LobbyGate.SetResult(true);
+            await createTask;
+            Assert(client.Creates == 0, "M-4: error phase reset invalidates pending CreateMayhemLobby");
+        }
+    }
+
+    static async Task TestWsSubscribeTimeout()
+    {
+        // 1. Hanging SendAsync during subscription times out and disposes socket
+        var sock = new FakeSocket { HangSendOnCall = 2 };
+        bool timedOut = false;
+        try
+        {
+            await LeagueClient.OpenEventsCore(ct => Task.FromResult<WebSocket>(sock), 80, CancellationToken.None);
+        }
+        catch (TimeoutException) { timedOut = true; }
+        Assert(timedOut && sock.Disposed && sock.SendCount == 2,
+            "M-5: connectCts timeout covers WS subscribe SendAsync calls and disposes socket");
+
+        // 2. Caller cancellation throws OperationCanceledException (not TimeoutException)
+        var sock2 = new FakeSocket { HangSendOnCall = 1 };
+        var callerCts = new CancellationTokenSource();
+        callerCts.CancelAfter(40);
+        bool cancelled = false;
+        try
+        {
+            await LeagueClient.OpenEventsCore(ct => Task.FromResult<WebSocket>(sock2), 5000, callerCts.Token);
+        }
+        catch (OperationCanceledException) { cancelled = true; }
+        callerCts.Dispose();
+        Assert(cancelled && sock2.Disposed,
+            "M-5: caller cancellation during WS subscribe throws OperationCanceledException");
+    }
+
+    static async Task TestBoundariesAndEdgeCases()
+    {
+        // M-6: benchChampions containing null elements
+        var client = new Tests();
+        using (var app = new Engine(() => client, new Options { AutoAccept = false }))
+        {
+            await app.Poll();
+            app.HandleEvent(new ClientEvent {
+                Kind = EventKind.Select,
+                Select = new Selection {
+                    localPlayerCellId = 2, benchEnabled = true,
+                    timer = new SelectionTimer { phase = "FINALIZATION" },
+                    myTeam = new[] { 1, 2, 103, 3, 4 }.Select((cid, cell) => new Champion { cellId = cell, championId = cid }).ToArray(),
+                    benchChampions = new[] { null, new Champion { championId = 81 }, null, new Champion { championId = 222 } }
+                }
+            });
+            Assert(app.Bench.SequenceEqual(new[] { 81, 222 }), "M-6: null entries in benchChampions are ignored safely");
+        }
+
+        // M-6: InstallPath invalid chars and lockfile size limit
+        Assert(LeagueClient.ResolveLockfileFolder(null, "\"C:\\LOL\"|<bad>") == null,
+            "M-6: invalid InstallPath characters return null instead of throwing");
+        Assert(LeagueClient.ResolveLockfileFolder(null, @"C:\LOL") == @"C:\LOL\LeagueClient",
+            "M-6: valid InstallPath resolves LeagueClient folder");
+
+        string dir = Path.Combine(Path.GetTempPath(), "HexSwapLock-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string okLock = Path.Combine(dir, "ok.lock");
+            File.WriteAllText(okLock, "LeagueClient:4321:54321:secret_token:https");
+            int port; string token;
+            Assert(LeagueClient.TryReadLockfile(okLock, 4321, out port, out token) && port == 54321 && token == "secret_token",
+                "M-6: valid lockfile parsed");
+            Assert(!LeagueClient.TryReadLockfile(okLock, 9999, out port, out token),
+                "M-6: lockfile with mismatched PID rejected");
+
+            string hugeLock = Path.Combine(dir, "huge.lock");
+            File.WriteAllText(hugeLock, "LeagueClient:4321:54321:" + new string('a', LeagueClient.MaxLockfileBytes + 10) + ":https");
+            Assert(!LeagueClient.TryReadLockfile(hugeLock, 4321, out port, out token),
+                "M-6: lockfile exceeding 4 KB limit rejected");
+
+            // L-3: Options.Save with bare relative filename (no directory part)
+            string oldCwd = Environment.CurrentDirectory;
+            try
+            {
+                Environment.CurrentDirectory = dir;
+                new Options { AutoAccept = false, DelayMinMs = 50, DelayMaxMs = 100 }.Save("relative-settings.json");
+                var loaded = Options.Read("relative-settings.json");
+                Assert(!loaded.AutoAccept && loaded.DelayMinMs == 50 && loaded.DelayMaxMs == 100 &&
+                    Directory.GetFiles(dir, "*.tmp").Length == 0,
+                    "L-3: Options.Save handles bare relative filename without leaving temp files");
+            }
+            finally { Environment.CurrentDirectory = oldCwd; }
+        }
+        finally { Directory.Delete(dir, true); }
+
+        // L-4: WAMP large message (>256KB) shrinks buffer, oversized (>4MB) is dropped & shrinks buffer,
+        // and >2MB valid JSON parses with unified MaxJsonLength
+        var sock = new FakeSocket();
+        string pad300k = new string('x', 300 * 1024);
+        string largeMsg = "[8,\"OnJsonApiEvent_lol-gameflow_v1_session\",{\"uri\":\"/lol-gameflow/v1/session\",\"eventType\":\"Update\",\"extra\":\"" +
+            pad300k + "\",\"data\":{\"phase\":\"Lobby\",\"gameData\":{\"queue\":{\"id\":2400}}}}]";
+        sock.EnqueueText(largeMsg, 4096);
+        string hugePad = new string('y', 2200 * 1024);
+        string twoPointTwoMb = "[8,\"OnJsonApiEvent_lol-gameflow_v1_session\",{\"uri\":\"/lol-gameflow/v1/session\",\"eventType\":\"Update\",\"extra\":\"" +
+            hugePad + "\",\"data\":{\"phase\":\"ChampSelect\",\"gameData\":{\"queue\":{\"id\":450}}}}]";
+        sock.EnqueueText(twoPointTwoMb, 8192);
+        sock.EnqueueClose();
+        using (var stream = new LcuEventStream(sock))
+        {
+            var e1 = await stream.Next(CancellationToken.None);
+            Assert(e1 != null && e1.Flow.phase == "Lobby" && stream.BufferCapacity <= LcuEventStream.MaxRetainedBufferBytes,
+                "L-4: LcuEventStream shrinks MemoryStream capacity after large (>256KB) message");
+            var e2 = await stream.Next(CancellationToken.None);
+            Assert(e2 != null && e2.Flow.phase == "ChampSelect" && stream.BufferCapacity <= LcuEventStream.MaxRetainedBufferBytes,
+                "L-4: LcuEventStream parses >2MB JSON under unified 4MB limit and shrinks buffer");
+        }
+    }
+
     async Task Run()
     {
         var prefs = new Options();
@@ -1283,6 +1734,13 @@ class Tests : Demo
         await TestCreateLobby();
         await TestAutoReturn();
         await TestEarlyReturn();
+        await TestPendingSwapWsEventsAndConflictRecovery();
+        await TestDisposeDuringDiscovery();
+        await TestReservationRespectsSwapThrottle();
+        await TestWsInitialPollNonBlockingAndStaleEventProtection();
+        await TestTransient404AndLobbyCheckInvalidation();
+        await TestWsSubscribeTimeout();
+        await TestBoundariesAndEdgeCases();
     }
 
     static void Main(string[] args)

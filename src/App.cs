@@ -3,6 +3,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -18,8 +21,8 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("海克斯秒换")]
 [assembly: AssemblyProduct("HexSwap")]
-[assembly: AssemblyVersion("1.4.1.0")]
-[assembly: AssemblyFileVersion("1.4.1.0")]
+[assembly: AssemblyVersion("1.4.2.0")]
+[assembly: AssemblyFileVersion("1.4.2.0")]
 
 namespace HexSwap
 {
@@ -54,18 +57,80 @@ namespace HexSwap
         Button ButtonOf(string key) { return Find<Button>(key); }
         string Name(int id) { return heroes.Name(id); }
 
+        static int fatalReported;
+
+        static void ReportUnhandled(Exception ex)
+        {
+            if (Interlocked.Exchange(ref fatalReported, 1) != 0) return;
+            try
+            {
+                string detail = ex == null ? "" : "\n\n" + ex.Message;
+                MessageBox.Show("程序遇到未预期的错误，即将退出。" + detail,
+                    "海克斯秒换", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            catch (Exception) { }
+        }
+
+        internal static Mutex TryAcquireInstance(string name)
+        {
+            bool first;
+            try
+            {
+                MutexSecurity security = null;
+                try
+                {
+                    using (var identity = WindowsIdentity.GetCurrent())
+                    {
+                        if (identity != null && identity.User != null)
+                        {
+                            security = new MutexSecurity();
+                            security.AddAccessRule(new MutexAccessRule(
+                                identity.User, MutexRights.FullControl, AccessControlType.Allow));
+                        }
+                    }
+                }
+                catch (Exception) { security = null; }
+                var mutex = security != null
+                    ? new Mutex(true, name, out first, security)
+                    : new Mutex(true, name, out first);
+                if (!first) { mutex.Dispose(); return null; }
+                return mutex;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return null;
+            }
+        }
+
         [STAThread]
         static void Main(string[] args)
         {
-            bool demo = args.Contains("--demo");
-            bool first;
-            using (var mutex = new Mutex(true,@"Local\HexSwap.Desktop" + (demo ? ".Demo" : ""),out first))
+            AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e) {
+                ReportUnhandled(e.ExceptionObject as Exception);
+            };
+            TaskScheduler.UnobservedTaskException += delegate(object s, UnobservedTaskExceptionEventArgs e) {
+                e.SetObserved();
+            };
+            try
             {
-                if (!first) { MessageBox.Show("工具已在运行，请查看任务栏。","海克斯秒换"); return; }
-                var application = new Application();
-                var app = new App(demo);
-                app.window.Loaded += async delegate { await app.engine.Run(); };
-                application.Run(app.window);
+                bool demo = args.Contains("--demo");
+                using (var mutex = TryAcquireInstance(@"Local\HexSwap.Desktop" + (demo ? ".Demo" : "")))
+                {
+                    if (mutex == null) { MessageBox.Show("工具已在运行，请查看任务栏。", "海克斯秒换"); return; }
+                    var application = new Application();
+                    application.DispatcherUnhandledException += delegate(object s, DispatcherUnhandledExceptionEventArgs e) {
+                        e.Handled = true;
+                        ReportUnhandled(e.Exception);
+                        try { application.Shutdown(1); } catch (Exception) { }
+                    };
+                    var app = new App(demo);
+                    app.window.Loaded += async delegate { await app.engine.Run(); };
+                    application.Run(app.window);
+                }
+            }
+            catch (Exception ex)
+            {
+                ReportUnhandled(ex);
             }
         }
 
@@ -83,9 +148,8 @@ namespace HexSwap
                     previousHero = -1;
                     Render();
                 }
-                if (id == 0)
-                    foreach (var update in refreshButtons.Values) update(false);
-                else if (refreshButtons.ContainsKey(id)) refreshButtons[id](false);
+                if (id != 0 && refreshButtons.ContainsKey(id))
+                    refreshButtons[id](false);
             };
             engine.Changed = async delegate {
                 Render();
@@ -105,9 +169,10 @@ namespace HexSwap
             window.SourceInitialized += delegate { FitCurrentMonitor(); };
             window.DpiChanged += delegate { window.Dispatcher.BeginInvoke(new Action(FitCurrentMonitor)); };
             Find<Grid>("TitleBar").MouseLeftButtonDown += delegate(object s,MouseButtonEventArgs e) {
-                if (e.ButtonState == MouseButtonState.Pressed)
+                if (e.ButtonState == MouseButtonState.Pressed && Mouse.LeftButton == MouseButtonState.Pressed)
                 {
-                    window.DragMove();
+                    try { window.DragMove(); }
+                    catch (InvalidOperationException) { }
                     FitCurrentMonitor();
                 }
             };
@@ -163,16 +228,25 @@ namespace HexSwap
                 var box = Find<TextBox>(key);
                 box.Text = (key=="DelayMin" ? options.DelayMinMs : options.DelayMaxMs).ToString();
                 box.PreviewTextInput += delegate(object s,TextCompositionEventArgs e) {
-                    e.Handled = String.IsNullOrEmpty(e.Text) || e.Text.Any(ch => !Char.IsDigit(ch));
+                    e.Handled = String.IsNullOrEmpty(e.Text) || e.Text.Any(ch => ch < '0' || ch > '9');
                 };
                 box.PreviewKeyDown += delegate(object s,KeyEventArgs e) {
                     if (e.Key == Key.Space) { e.Handled = true; return; }
                     if (e.Key == Key.Enter) { CommitDelayRange(); Keyboard.ClearFocus(); e.Handled = true; }
                 };
                 DataObject.AddPastingHandler(box, delegate(object s,DataObjectPastingEventArgs e) {
-                    if (!e.DataObject.GetDataPresent(typeof(string))) { e.CancelCommand(); return; }
+                    e.CancelCommand();
+                    if (!e.DataObject.GetDataPresent(typeof(string))) return;
                     var pasted = (e.DataObject.GetData(typeof(string)) as string ?? "").Trim();
-                    if (pasted.Length == 0 || pasted.Any(ch => !Char.IsDigit(ch))) e.CancelCommand();
+                    if (pasted.Length == 0 || pasted.Any(ch => ch < '0' || ch > '9')) return;
+                    var current = box.Text ?? "";
+                    int start = box.SelectionStart;
+                    int length = box.SelectionLength;
+                    string next = current.Substring(0, start) + pasted + current.Substring(start + length);
+                    if (box.MaxLength > 0 && next.Length > box.MaxLength)
+                        next = next.Substring(0, box.MaxLength);
+                    box.Text = next;
+                    box.CaretIndex = Math.Min(start + pasted.Length, next.Length);
                 });
             }
             var range = Find<StackPanel>("DelayRange");
@@ -185,14 +259,38 @@ namespace HexSwap
             Render();
         }
 
+        [DllImport("user32.dll")]
+        static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+
+        [DllImport("shcore.dll")]
+        static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
         void FitCurrentMonitor()
         {
             var source=PresentationSource.FromVisual(window);
             if (source==null || source.CompositionTarget==null) return;
             var handle=new System.Windows.Interop.WindowInteropHelper(window).Handle;
             var area=System.Windows.Forms.Screen.FromHandle(handle).WorkingArea;
-            var size=source.CompositionTarget.TransformFromDevice.Transform(new Vector(area.Width,area.Height));
-            if (size.X>0 && size.Y>0) FitWorkArea(new Size(size.X,size.Y));
+            double width = 0, height = 0;
+            try
+            {
+                uint dpiX, dpiY;
+                IntPtr monitor = MonitorFromWindow(handle, 2);
+                if (monitor != IntPtr.Zero && GetDpiForMonitor(monitor, 0, out dpiX, out dpiY) == 0 && dpiX > 0 && dpiY > 0)
+                {
+                    width = area.Width * 96.0 / dpiX;
+                    height = area.Height * 96.0 / dpiY;
+                }
+            }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
+            if (width <= 0 || height <= 0)
+            {
+                var size=source.CompositionTarget.TransformFromDevice.Transform(new Vector(area.Width,area.Height));
+                width = size.X;
+                height = size.Y;
+            }
+            if (width>0 && height>0) FitWorkArea(new Size(width,height));
         }
 
         internal void FitWorkArea(Size work)

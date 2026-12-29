@@ -1,11 +1,16 @@
 param([switch]$Test)
 $ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
-$fx = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319'
+$fx = @('Microsoft.NET\Framework64\v4.0.30319','Microsoft.NET\Framework\v4.0.30319') |
+  ForEach-Object { Join-Path $env:windir $_ } |
+  Where-Object { Test-Path (Join-Path $_ 'csc.exe') } |
+  Select-Object -First 1
+if (-not $fx) { throw 'Cannot find .NET Framework 4.x csc.exe' }
 $csc = Join-Path $fx 'csc.exe'
-New-Item -ItemType Directory -Force -Path output,dist | Out-Null
+$outDir = if ($Test) { 'output' } else { 'dist' }
+New-Item -ItemType Directory -Force -Path output,$outDir | Out-Null
 & .\scripts\New-AppIcon.ps1 -Destination "$PSScriptRoot\output\HexSwap.ico"
-$common = @('/nologo','/utf8output','/codepage:65001','/optimize+','/platform:anycpu',
+$common = @('/nologo','/warn:4','/utf8output','/codepage:65001','/optimize+','/platform:anycpu',
   '/r:System.Management.dll','/r:System.Web.Extensions.dll','/r:System.Net.Http.dll',
   'src\Client.cs','src\Engine.cs','src\Demo.cs','src\GameLauncher.cs')
 if ($Test) {
@@ -25,10 +30,12 @@ try {
     }
 } finally { $writer.Close() }
 $wpf = @('PresentationCore','PresentationFramework','WindowsBase') | ForEach-Object { "/r:$fx\WPF\$_.dll" }
-$wpf += @('/r:System.Windows.Forms.dll','/r:System.Drawing.dll','src\HeroCatalog.cs','/win32icon:output\HexSwap.ico')
-& $csc /target:winexe /out:dist\HexSwap.exe @common @wpf /r:System.Xaml.dll /resource:output\Heroes.resources,Heroes.resources /resource:src\Main.xaml,Main.xaml src\App.cs
+$wpf += @('/r:System.Windows.Forms.dll','/r:System.Drawing.dll','src\HeroCatalog.cs',
+  '/win32icon:output\HexSwap.ico','/win32manifest:src\app.manifest')
+$appOut = Join-Path $outDir 'HexSwap.exe'
+& $csc /target:winexe "/out:$appOut" @common @wpf /r:System.Xaml.dll /resource:output\Heroes.resources,Heroes.resources /resource:src\Main.xaml,Main.xaml src\App.cs
 if ($LASTEXITCODE) { throw 'App compilation failed' }
-Get-Item dist\HexSwap.exe | Format-Table FullName,Length
+Get-Item $appOut | Format-Table FullName,Length
 if ($Test) {
     & $csc /target:exe /main:WindowTests /out:output\WindowTests.exe @common @wpf "/r:$fx\WPF\UIAutomationProvider.dll" "/r:$fx\WPF\UIAutomationTypes.dll" /r:System.Xaml.dll /resource:output\Heroes.resources,Heroes.resources /resource:src\Main.xaml,Main.xaml src\App.cs test\WindowTests.cs
     if ($LASTEXITCODE) { throw 'Window test compilation failed' }

@@ -74,10 +74,24 @@ namespace HexSwap
         public void Save(string file)
         {
             Normalize();
-            Directory.CreateDirectory(Path.GetDirectoryName(file));
-            File.WriteAllText(file + ".tmp", new JavaScriptSerializer().Serialize(this));
-            if (File.Exists(file)) File.Replace(file + ".tmp", file, null);
-            else File.Move(file + ".tmp", file);
+            string dir = Path.GetDirectoryName(file);
+            if (!String.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(temp, new JavaScriptSerializer().Serialize(this));
+                if (File.Exists(file)) File.Replace(temp, file, null);
+                else File.Move(temp, file);
+                temp = null;
+            }
+            finally
+            {
+                if (temp != null)
+                {
+                    try { File.Delete(temp); }
+                    catch (Exception) { }
+                }
+            }
         }
     }
 
@@ -99,6 +113,8 @@ namespace HexSwap
         readonly Stopwatch clock = Stopwatch.StartNew();
         readonly Random random = new Random();
         readonly CancellationTokenSource stopCts = new CancellationTokenSource();
+        readonly CancellationToken stopToken;
+        readonly object stopGate = new object();
         readonly Dictionary<int, long> benchReadyAt = new Dictionary<int, long>();
 
         internal Func<long> NowMs;
@@ -114,8 +130,8 @@ namespace HexSwap
             get { return !stopped && client != null && Error == 0 && Phase == "None" && !CreatingLobby; }
         }
         public IHeroAssets Assets { get { return client as IHeroAssets; } }
-        bool stopped, accepted, sendingAccept, initialPicksComplete, hasSwapped;
-        int revision, attempts, reservationSeq;
+        bool stopped, runActive, stopCtsDisposed, accepted, sendingAccept, initialPicksComplete, hasSwapped;
+        int revision, selectRevision, swapSelectSeq, attempts, reservationSeq;
         long retryAfterMs, lastSwapAtMs, nextWsAttemptMs = long.MinValue;
         CancellationTokenSource reservationCts, acceptCts, returnCts;
         long gameId;
@@ -132,6 +148,8 @@ namespace HexSwap
         public Action StatusChanged = delegate {};
         TaskCompletionSource<bool> waitingReservation;
         Selection pendingSelect;
+        bool swapSelectReceived;
+        Selection swapSelectSnapshot;
 
         public int Error = -5;
         public int Current, Pending, Queue, Reserved;
@@ -153,6 +171,7 @@ namespace HexSwap
         {
             this.discover = discover;
             this.settings = settings;
+            stopToken = stopCts.Token;
             NowMs = () => clock.ElapsedMilliseconds;
             DelayAsync = (ms, ct) => Task.Delay(ms, ct);
             NextRandom = (min, max) => { lock (random) { return random.Next(min, max + 1); } };
@@ -306,7 +325,7 @@ namespace HexSwap
             if (lastReturnGameId.HasValue &&
                 (gameId == 0 || lastReturnGameId == 0 || lastReturnGameId == gameId)) return;
 
-            var cts = CancellationTokenSource.CreateLinkedTokenSource(stopCts.Token);
+            var cts = CancellationTokenSource.CreateLinkedTokenSource(stopToken);
             returnCts = cts;
             try
             {
@@ -404,6 +423,7 @@ namespace HexSwap
 
         void SetRoster(Selection select)
         {
+            selectRevision++;
             if (select == null)
             {
                 Current = 0;
@@ -421,7 +441,7 @@ namespace HexSwap
             int nextCurrent = me == null ? 0 : me.championId;
             int[] nextBench = select.benchEnabled == false || select.benchChampions == null
                 ? new int[0]
-                : select.benchChampions.Select(x => x.championId)
+                : select.benchChampions.Where(x => x != null).Select(x => x.championId)
                     .Where(id => id > 0 && id != nextCurrent).Distinct().ToArray();
 
             long now = NowMs();
@@ -477,12 +497,22 @@ namespace HexSwap
                 attempts >= 2 || NowMs() < retryAfterMs)
                 return;
 
-            var cts = CancellationTokenSource.CreateLinkedTokenSource(stopCts.Token);
+            var cts = CancellationTokenSource.CreateLinkedTokenSource(stopToken);
             acceptCts = cts;
             StatusChanged();
             try
             {
-                ReadyCheck ready = initialReady ?? await client.Ready();
+                ReadyCheck ready;
+                if (initialReady != null) ready = initialReady;
+                else
+                {
+                    try { ready = await client.Ready(); }
+                    catch (ClientError ex)
+                    {
+                        if (ex.Code == 404) return;
+                        throw;
+                    }
+                }
                 if (stopped || cts.IsCancellationRequested || ready == null) return;
                 PlayerResponse = ready.playerResponse;
                 if (ready.state != "InProgress" || ready.playerResponse != "None")
@@ -497,13 +527,25 @@ namespace HexSwap
                 if (stopped || cts.IsCancellationRequested || !settings.CanAutoAccept(queue)) return;
 
                 // Revalidate ReadyCheck, GameFlow, queue and toggle after the human-like delay.
-                ReadyCheck latestReady = await client.Ready();
+                ReadyCheck latestReady;
+                try { latestReady = await client.Ready(); }
+                catch (ClientError ex)
+                {
+                    if (ex.Code == 404) return;
+                    throw;
+                }
                 if (stopped || cts.IsCancellationRequested || latestReady == null) return;
                 PlayerResponse = latestReady.playerResponse;
                 if (latestReady.state != "InProgress" || latestReady.playerResponse != "None")
                     return;
 
-                Flow latestFlow = await client.GameFlow();
+                Flow latestFlow;
+                try { latestFlow = await client.GameFlow(); }
+                catch (ClientError ex)
+                {
+                    if (ex.Code == 404) return;
+                    throw;
+                }
                 if (stopped || cts.IsCancellationRequested || latestFlow == null ||
                     latestFlow.phase != "ReadyCheck" || latestFlow.QueueId() != queue || !settings.CanAutoAccept(queue))
                     return;
@@ -547,7 +589,7 @@ namespace HexSwap
                     Phase == "ReadyCheck" && Queue == queue && settings.CanAutoAccept(queue))
                 {
                     long wait = retryAfterMs - NowMs();
-                    if (wait > 0) await SafeDelay((int)Math.Min(wait, Int32.MaxValue), stopCts.Token);
+                    if (wait > 0) await SafeDelay((int)Math.Min(wait, Int32.MaxValue), stopToken);
                     if (!stopped && !accepted && attempts < 2 &&
                         Phase == "ReadyCheck" && Queue == queue && settings.CanAutoAccept(queue))
                         await MaybeAccept(queue, null);
@@ -568,6 +610,8 @@ namespace HexSwap
                 if (Phase != "ChampSelect" || !Supported)
                 {
                     pendingSelect = null;
+                    swapSelectReceived = false;
+                    swapSelectSnapshot = null;
                     SetRoster(null);
                 }
                 else if (pendingSelect != null && Pending == 0)
@@ -592,17 +636,21 @@ namespace HexSwap
 
             if (ev.Kind == EventKind.Select)
             {
+                if (Pending != 0)
+                {
+                    pendingSelect = null;
+                    swapSelectSeq++;
+                    swapSelectReceived = true;
+                    swapSelectSnapshot = ev.Deleted ? null : ev.Select;
+                    return;
+                }
                 if (ev.Deleted || ev.Select == null)
                 {
                     pendingSelect = null;
-                    if (Pending == 0)
-                    {
-                        SetRoster(null);
-                        Changed();
-                    }
+                    SetRoster(null);
+                    Changed();
                     return;
                 }
-                if (Pending != 0) return;
                 if (Phase == "ChampSelect" && Supported)
                 {
                     Error = 0;
@@ -652,6 +700,7 @@ namespace HexSwap
                 if (stopped) return false;
                 var failure = ex as ClientError;
                 Error = failure == null ? -6 : failure.Code;
+                lobbyCheck++;
                 Phase = "";
                 Queue = 0;
                 pendingSelect = null;
@@ -662,7 +711,12 @@ namespace HexSwap
             }
         }
 
-        public async Task Poll()
+        public Task Poll()
+        {
+            return Poll(true);
+        }
+
+        async Task Poll(bool awaitActions)
         {
             if (stopped || Pending != 0) return;
             int serial = revision;
@@ -687,22 +741,38 @@ namespace HexSwap
                 string phase = flow == null ? "None" : flow.phase ?? "None";
                 Selection select = null;
                 if (phase == "ChampSelect" && Flow.IsSupportedQueue(queue))
-                    select = await client.Select();
+                {
+                    try { select = await client.Select(); }
+                    catch (ClientError ex)
+                    {
+                        if (ex.Code != 404) throw;
+                        select = null;
+                    }
+                }
                 if (stopped || serial != revision) return;
                 Error = 0;
                 SetFlow(flow);
                 pendingSelect = null;
                 SetRoster(select);
                 Changed();
-                if (phase == "ReadyCheck") await MaybeAccept(queue, null);
+                if (phase == "ReadyCheck")
+                {
+                    if (awaitActions) await MaybeAccept(queue, null);
+                    else { var _ = AcceptFromEvent(queue, null); }
+                }
                 else ResetReadyCheck();
-                if (IsReturnPhase(phase)) await UpdateAutoReturn();
+                if (IsReturnPhase(phase))
+                {
+                    if (awaitActions) await UpdateAutoReturn();
+                    else { var _ = UpdateAutoReturn(); }
+                }
             }
             catch (Exception ex)
             {
                 if (stopped || serial != revision) return;
                 var failure = ex as ClientError;
                 Error = failure == null ? -6 : failure.Code;
+                lobbyCheck++;
                 CancelReturn();
                 ReturnState = ReturnStatus.Idle;
                 Phase = "";
@@ -710,8 +780,7 @@ namespace HexSwap
                 pendingSelect = null;
                 SetRoster(null);
                 ResetReadyCheck();
-                if (Error == 404) { Error = 0; Phase = "None"; }
-                else if (client != null) { client.Dispose(); client = null; }
+                if (client != null) { client.Dispose(); client = null; }
                 Changed();
             }
         }
@@ -740,11 +809,11 @@ namespace HexSwap
 
                 ClearReservation(null, false, false);
                 int seq = ++reservationSeq;
-                var cts = CancellationTokenSource.CreateLinkedTokenSource(stopCts.Token);
+                var cts = CancellationTokenSource.CreateLinkedTokenSource(stopToken);
                 reservationCts = cts;
                 Reserved = id;
                 ReservedDelayMs = extraMs;
-                var waiting = waitForPicks ? new TaskCompletionSource<bool>() : null;
+                var waiting = waitForPicks ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
                 waitingReservation = waiting;
                 Log("已预约换为" + Name(id) + (waitForPicks ? "，等待初选阶段结束" : " · " + plan), false);
                 Changed();
@@ -760,7 +829,14 @@ namespace HexSwap
                     long deadline;
                     if (stopped || seq != reservationSeq || !benchReadyAt.TryGetValue(id, out deadline)) return false;
                     readyAt = deadline;
-                    long waitMs = Math.Max(0, deadline - NowMs()) + extraMs;
+                    long now = NowMs();
+                    long targetAt = Math.Max(now, deadline) + extraMs;
+                    if (hasSwapped)
+                    {
+                        long throttleAt = lastSwapAtMs + SwapThrottleMs;
+                        if (throttleAt > targetAt) targetAt = throttleAt;
+                    }
+                    long waitMs = Math.Max(0, targetAt - now);
                     await DelayAsync((int)Math.Min(waitMs, Int32.MaxValue), cts.Token);
                 }
                 catch (OperationCanceledException)
@@ -800,18 +876,22 @@ namespace HexSwap
             }
             // A rejected click must not discard a valid pending reservation.
             if (Reserved != 0) ClearReservation(null, false, false);
+            var connection = client;
             hasSwapped = true;
             lastSwapAtMs = NowMs();
             revision++;
+            swapSelectReceived = false;
+            swapSelectSnapshot = null;
             Pending = id;
             Changed();
             long sentAt = NowMs();
             bool confirming = false;
+            bool swapFailed = false;
             try
             {
                 try
                 {
-                    await client.Swap(id);
+                    await connection.Swap(id);
                 }
                 finally
                 {
@@ -823,12 +903,18 @@ namespace HexSwap
                 {
                     if (delay != 0)
                     {
-                        try { await DelayAsync(delay, stopCts.Token); }
+                        try { await DelayAsync(delay, stopToken); }
                         catch (OperationCanceledException) { return false; }
                     }
                     if (stopped) return false;
-                    var session = await client.Select();
+                    int beforeSelect = swapSelectSeq;
+                    var session = await connection.Select();
                     if (stopped) return false;
+                    if (swapSelectSeq == beforeSelect)
+                    {
+                        swapSelectReceived = false;
+                        swapSelectSnapshot = null;
+                    }
                     SetRoster(session);
                     if (Current == id)
                     {
@@ -841,6 +927,7 @@ namespace HexSwap
             }
             catch (Exception ex)
             {
+                swapFailed = true;
                 var failure = ex as ClientError;
                 string reason = confirming ? "确认失败" : "请求失败";
                 string status = failure == null ? "请查看客户端" : "HTTP " + failure.Code;
@@ -848,11 +935,43 @@ namespace HexSwap
             }
             finally
             {
+                bool applyDeferred = swapSelectReceived;
+                Selection deferred = swapSelectSnapshot;
+                swapSelectReceived = false;
+                swapSelectSnapshot = null;
                 Pending = 0;
                 revision++;
-                if (!stopped) Changed();
+                if (!stopped)
+                {
+                    if (applyDeferred)
+                    {
+                        if (deferred == null) SetRoster(null);
+                        else if (Phase == "ChampSelect" && Supported) SetRoster(deferred);
+                    }
+                    Changed();
+                    if (!applyDeferred && swapFailed && connection == client &&
+                        Phase == "ChampSelect" && Supported)
+                    {
+                        var _ = RefreshSelectAfterSwap(connection, selectRevision);
+                    }
+                }
             }
             return false;
+        }
+
+        async Task RefreshSelectAfterSwap(IClient connection, int expectedSelectRevision)
+        {
+            try
+            {
+                var session = await connection.Select();
+                if (stopped || connection != client || Pending != 0 ||
+                    selectRevision != expectedSelectRevision ||
+                    Phase != "ChampSelect" || !Supported)
+                    return;
+                SetRoster(session);
+                Changed();
+            }
+            catch (Exception) { }
         }
 
         internal int PollIntervalMs()
@@ -866,96 +985,140 @@ namespace HexSwap
 
         public async Task Run()
         {
-            while (!stopped)
+            lock (stopGate)
             {
-                if (client == null)
+                if (stopped) return;
+                runActive = true;
+            }
+            try
+            {
+                while (!stopped)
                 {
-                    if (!await EnsureClient())
+                    if (client == null)
                     {
-                        await SafeDelay(4000, stopCts.Token);
-                        continue;
-                    }
-                }
-
-                var eventClient = client as IEventClient;
-                if (eventClient != null && NowMs() >= nextWsAttemptMs)
-                {
-                    IClientEventStream stream = null;
-                    try
-                    {
-                        stream = await eventClient.OpenEvents(stopCts.Token);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        if (stream != null) stream.Dispose();
-                        break;
-                    }
-                    catch (Exception)
-                    {
-                        if (stream != null) stream.Dispose();
-                        stream = null;
-                        nextWsAttemptMs = NowMs() + WsRetryMs;
-                    }
-
-                    if (stopped)
-                    {
-                        if (stream != null) stream.Dispose();
-                        break;
-                    }
-
-                    if (stream != null)
-                    {
-                        UsingEvents = true;
-                        try
+                        if (!await EnsureClient())
                         {
-                            // Pull initial snapshot via HTTP once subscribed, then rely purely on WS events.
-                            await Poll();
-                            if (!stopped && client != null)
-                            {
-                                while (!stopped)
-                                {
-                                    ClientEvent ev = await stream.Next(stopCts.Token);
-                                    if (ev == null || stopped) break;
-                                    HandleEvent(ev);
-                                }
-                            }
-                        }
-                        catch (OperationCanceledException) { }
-                        catch (Exception) { }
-                        finally
-                        {
-                            UsingEvents = false;
-                            stream.Dispose();
-                        }
-
-                        if (stopped) break;
-                        nextWsAttemptMs = NowMs() + WsRetryMs;
-                        if (client == null)
-                        {
-                            await SafeDelay(4000, stopCts.Token);
+                            if (stopped) break;
+                            await SafeDelay(4000, stopToken);
                             continue;
                         }
-                        await Poll();
-                        if (stopped) break;
-                        await SafeDelay(PollIntervalMs(), stopCts.Token);
-                        continue;
                     }
-                }
 
-                await Poll();
-                if (stopped) break;
-                await SafeDelay(PollIntervalMs(), stopCts.Token);
+                    var eventClient = client as IEventClient;
+                    if (eventClient != null && NowMs() >= nextWsAttemptMs)
+                    {
+                        IClientEventStream stream = null;
+                        try
+                        {
+                            stream = await eventClient.OpenEvents(stopToken);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            if (stream != null) stream.Dispose();
+                            if (stopped) break;
+                            stream = null;
+                            nextWsAttemptMs = NowMs() + WsRetryMs;
+                        }
+                        catch (Exception)
+                        {
+                            if (stream != null) stream.Dispose();
+                            stream = null;
+                            nextWsAttemptMs = NowMs() + WsRetryMs;
+                        }
+
+                        if (stopped)
+                        {
+                            if (stream != null) stream.Dispose();
+                            break;
+                        }
+
+                        if (stream != null)
+                        {
+                            UsingEvents = true;
+                            try
+                            {
+                                // Pull initial snapshot via HTTP once subscribed without blocking WS consumption,
+                                // and discard any stale WS events buffered before the authoritative snapshot.
+                                Task<ClientEvent> nextEvent = stream.Next(stopToken);
+                                bool streamClosed = false;
+                                for (int syncAttempt = 0; syncAttempt < 3 && !stopped && client != null; syncAttempt++)
+                                {
+                                    int drained = 0;
+                                    while (nextEvent.IsCompleted && drained < 64)
+                                    {
+                                        ClientEvent stale = await nextEvent;
+                                        if (stale == null || stopped) { streamClosed = true; break; }
+                                        drained++;
+                                        nextEvent = stream.Next(stopToken);
+                                    }
+                                    if (streamClosed || stopped) break;
+                                    await Poll(false);
+                                    if (stopped || client == null) break;
+                                    if (!nextEvent.IsCompleted) break;
+                                }
+                                while (!streamClosed && !stopped && client != null)
+                                {
+                                    ClientEvent ev = await nextEvent;
+                                    if (ev == null || stopped) break;
+                                    HandleEvent(ev);
+                                    nextEvent = stream.Next(stopToken);
+                                }
+                            }
+                            catch (OperationCanceledException) { }
+                            catch (Exception) { }
+                            finally
+                            {
+                                UsingEvents = false;
+                                stream.Dispose();
+                            }
+
+                            if (stopped) break;
+                            nextWsAttemptMs = NowMs() + WsRetryMs;
+                            if (client == null)
+                            {
+                                await SafeDelay(4000, stopToken);
+                                continue;
+                            }
+                            await Poll();
+                            if (stopped) break;
+                            await SafeDelay(PollIntervalMs(), stopToken);
+                            continue;
+                        }
+                    }
+
+                    await Poll();
+                    if (stopped) break;
+                    await SafeDelay(PollIntervalMs(), stopToken);
+                }
+            }
+            finally
+            {
+                bool disposeCts;
+                lock (stopGate)
+                {
+                    runActive = false;
+                    disposeCts = stopped && !stopCtsDisposed;
+                    if (disposeCts) stopCtsDisposed = true;
+                }
+                if (disposeCts) stopCts.Dispose();
             }
         }
 
         public void Dispose()
         {
-            if (stopped) return;
-            stopped = true;
+            bool disposeCts;
+            lock (stopGate)
+            {
+                if (stopped) return;
+                stopped = true;
+                disposeCts = !runActive && !stopCtsDisposed;
+                if (disposeCts) stopCtsDisposed = true;
+            }
             ClearReservation(null, false, false);
-            CancelAcceptWait();
+            CancelAcceptWait(true);
+            CancelReturn();
             try { stopCts.Cancel(); } catch (Exception) { }
-            stopCts.Dispose();
+            if (disposeCts) stopCts.Dispose();
             if (client != null) client.Dispose();
         }
     }

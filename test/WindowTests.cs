@@ -1,6 +1,8 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Security.AccessControl;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -21,13 +23,16 @@ class WindowTests
         public int Requests;
         public bool Bad;
         public byte[] Picture=File.ReadAllBytes("ui/icons/22.png");
+        public TaskCompletionSource<HeroInfo[]> DelayedHeroes;
         public TaskCompletionSource<byte[]> Delayed;
         public Task<HeroInfo[]> Heroes()
         {
             if (Bad) throw new IOException();
+            if (DelayedHeroes!=null) return DelayedHeroes.Task;
             return Task.FromResult(new[] {
                 new HeroInfo { id=-1, name="无" },
                 new HeroInfo { id=9999, name="测试称号", description="新英雄" },
+                new HeroInfo { id=9998, name="新称号", description="补同步英雄" },
                 new HeroInfo { id=81, name="探险家", description="更新名称" }
             });
         }
@@ -91,6 +96,80 @@ class WindowTests
         Console.WriteLine("PASS broken PNG and JSON, failed requests, discarded stale response");
         foreach (string file in new[]{"81.png","9999.png","heroes.json"}) File.Delete(Path.Combine(path,file));
         Directory.Delete(path);
+
+        // M-2: Sync while busy must queue resync for transition into ChampSelect and new bench heroes
+        var lobbyGate = new TaskCompletionSource<HeroInfo[]>();
+        var resyncAssets = new Assets { DelayedHeroes = lobbyGate };
+        var catalog = new HeroCatalog(null);
+        var firstSync = catalog.Sync(resyncAssets, false, 0, new int[0]);
+        // Transition to ChampSelect while lobby summary request is still in-flight
+        await catalog.Sync(resyncAssets, true, 81, new[] { 9999 });
+        resyncAssets.DelayedHeroes = null;
+        lobbyGate.SetResult(new[] { new HeroInfo { id=9999, name="旧", description="旧名称" } });
+        await firstSync;
+        Check(catalog.Name(9999) == "新英雄" && catalog.ImageOf(9999) != null);
+
+        // New bench hero arrives while icon download is busy -> automatically fetched on follow-up pass
+        var iconGate = new TaskCompletionSource<byte[]>();
+        var benchAssets = new Assets { Delayed = iconGate };
+        var iconSync = catalog.Sync(benchAssets, true, 81, new[] { 9999 });
+        await catalog.Sync(benchAssets, true, 81, new[] { 9999, 9998 });
+        benchAssets.Delayed = null;
+        iconGate.SetResult(benchAssets.Picture);
+        await iconSync;
+        Check(catalog.ImageOf(9998) != null);
+        Console.WriteLine("PASS HeroCatalog.Sync queues resync when busy (lobby->ChampSelect and new bench hero)");
+    }
+
+    static void TestSingleInstanceMutex()
+    {
+        string name = @"Local\HexSwap.Test." + Guid.NewGuid().ToString("N");
+        using (var first = App.TryAcquireInstance(name))
+        {
+            Check(first != null);
+            Check(App.TryAcquireInstance(name) == null);
+        }
+        // Denied DACL simulates an elevated instance whose mutex denies normal-user access
+        string deniedName = @"Local\HexSwap.Denied." + Guid.NewGuid().ToString("N");
+        bool created;
+        var emptySecurity = new MutexSecurity();
+        using (var restricted = new Mutex(true, deniedName, out created, emptySecurity))
+        {
+            Check(created);
+            Check(App.TryAcquireInstance(deniedName) == null);
+        }
+        Console.WriteLine("PASS single-instance mutex handles duplicate launch and UnauthorizedAccessException");
+    }
+
+    static void TestDelayInputSanitization(App app)
+    {
+        var box = (TextBox)app.window.FindName("DelayMin");
+        string before = box.Text;
+        var fullWidth = new TextCompositionEventArgs(Keyboard.PrimaryDevice,
+            new TextComposition(InputManager.Current, box, "１２３"))
+            { RoutedEvent = UIElement.PreviewTextInputEvent };
+        box.RaiseEvent(fullWidth);
+        Check(fullWidth.Handled);
+
+        var ascii = new TextCompositionEventArgs(Keyboard.PrimaryDevice,
+            new TextComposition(InputManager.Current, box, "250"))
+            { RoutedEvent = UIElement.PreviewTextInputEvent };
+        box.RaiseEvent(ascii);
+        Check(!ascii.Handled);
+
+        // Pasting whitespace-padded ASCII digits normalizes cleanly; full-width digits are rejected
+        box.Text = "";
+        box.SelectAll();
+        var pasteOk = new DataObjectPastingEventArgs(new DataObject(DataFormats.UnicodeText, "  345  "), false, DataFormats.UnicodeText);
+        box.RaiseEvent(pasteOk);
+        Check(box.Text == "345");
+
+        var pasteFullWidth = new DataObjectPastingEventArgs(new DataObject(DataFormats.UnicodeText, "１２３"), false, DataFormats.UnicodeText);
+        box.RaiseEvent(pasteFullWidth);
+        Check(box.Text == "345");
+
+        box.Text = before;
+        Console.WriteLine("PASS delay input enforces ASCII digits and trims pasted values");
     }
 
     static void Capture(Window w, string name, int scale=1)
@@ -687,6 +766,8 @@ class WindowTests
                 await TestMissTiming(app);
                 await TestReservationEdit(app);
                 await TestUpdates(app,grid);
+                TestSingleInstanceMutex();
+                TestDelayInputSanitization(app);
                 await TestMatchStatus(app,demo);
                 app.engine.Error=-3;
                 app.engine.Bench=new int[0];
