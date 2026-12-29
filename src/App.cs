@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -21,8 +22,8 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("海克斯秒换")]
 [assembly: AssemblyProduct("HexSwap")]
-[assembly: AssemblyVersion("1.6.1.0")]
-[assembly: AssemblyFileVersion("1.6.1.0")]
+[assembly: AssemblyVersion("1.7.0.0")]
+[assembly: AssemblyFileVersion("1.7.0.0")]
 
 namespace HexSwap
 {
@@ -48,6 +49,26 @@ namespace HexSwap
         internal Func<PixelRect?> GetWindowPixelRect;
         internal Action<PixelRect> ApplyWindowPixelRect;
         internal Action SendToBottom;
+        internal IUpdater UpdaterClient;
+        internal Action<string> OpenBrowser;
+        internal Func<string> GetCurrentExecutablePath;
+        internal Func<int> GetCurrentProcessId;
+        internal Action RequestAppExit;
+        internal int AutoUpdateDelayMs = 2500;
+        internal bool AutoUpdateEnabled;
+        bool ownsUpdaterClient;
+        bool windowClosed;
+        bool checkingUpdate;
+        bool applyingUpdate;
+        UpdateInfo availableUpdate;
+        CancellationTokenSource updateCts;
+        bool updateBannerVisible;
+        bool updateBannerInfoOnly;
+        bool updateBannerError;
+        string updateBannerText;
+        string updateFallbackUrl;
+        bool showUpdateProgress;
+        int updateProgressPercent;
         bool applyingPosition, positionManaged, wasInGame;
         bool requestingLaunch;
         long launchDeadline;
@@ -126,6 +147,11 @@ namespace HexSwap
                 using (var mutex = TryAcquireInstance(@"Local\HexSwap.Desktop" + (demo ? ".Demo" : "")))
                 {
                     if (mutex == null) { MessageBox.Show("工具已在运行，请查看任务栏。", "海克斯秒换"); return; }
+                    if (!demo)
+                    {
+                        try { Updater.CleanupResidualFiles(Assembly.GetExecutingAssembly().Location); }
+                        catch (Exception) { }
+                    }
                     var application = new Application();
                     application.DispatcherUnhandledException += delegate(object s, DispatcherUnhandledExceptionEventArgs e) {
                         e.Handled = true;
@@ -133,7 +159,10 @@ namespace HexSwap
                         try { application.Shutdown(1); } catch (Exception) { }
                     };
                     var app = new App(demo);
-                    app.window.Loaded += async delegate { await app.engine.Run(); };
+                    app.window.Loaded += async delegate {
+                        app.StartAutoUpdateCheck();
+                        await app.engine.Run();
+                    };
                     application.Run(app.window);
                 }
             }
@@ -156,6 +185,19 @@ namespace HexSwap
             GetWindowPixelRect = ReadWindowPixelRect;
             ApplyWindowPixelRect = WriteWindowPixelRect;
             SendToBottom = DefaultSendToBottom;
+            AutoUpdateEnabled = !demo;
+            if (!demo)
+            {
+                UpdaterClient = new Updater();
+                ownsUpdaterClient = true;
+            }
+            OpenBrowser = OpenOfficialReleaseInBrowser;
+            GetCurrentExecutablePath = () => Assembly.GetExecutingAssembly().Location;
+            GetCurrentProcessId = () => {
+                using (var p = Process.GetCurrentProcess()) return p.Id;
+            };
+            RequestAppExit = () => window.Close();
+            updateCts = new CancellationTokenSource();
             heroes = new HeroCatalog(demo ? null : Path.Combine(Path.GetDirectoryName(file),"heroes"));
             engine = new Engine(demo ? (Func<IClient>)(() => preview ?? new Demo()) : LeagueClient.Connect,options);
             heroes.Updated = id => {
@@ -203,9 +245,21 @@ namespace HexSwap
                 RecordWindowPosition(true);
             };
             window.Closed += delegate {
+                windowClosed = true;
                 Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= onDisplayChanged;
                 positionSaveTimer.Stop();
                 countdown.Stop();
+                if (updateCts != null)
+                {
+                    try { updateCts.Cancel(); } catch (Exception) { }
+                    updateCts.Dispose();
+                    updateCts = null;
+                }
+                if (ownsUpdaterClient && UpdaterClient != null)
+                {
+                    UpdaterClient.Dispose();
+                    UpdaterClient = null;
+                }
                 if (wishlistWindow != null)
                 {
                     var panel = wishlistWindow;
@@ -256,6 +310,19 @@ namespace HexSwap
             pin.Checked += onPin;
             pin.Unchecked += onPin;
             ButtonOf("Help").Click += delegate { Help(); };
+            var checkUpdates = Find<CheckBox>("CheckUpdates");
+            checkUpdates.IsChecked = options.CheckUpdates;
+            RoutedEventHandler onCheckUpdatesToggle = delegate {
+                options.CheckUpdates = checkUpdates.IsChecked == true;
+                Log(options.CheckUpdates ? "已开启启动时检查更新" : "已关闭启动时检查更新", false);
+                Save();
+            };
+            checkUpdates.Checked += onCheckUpdatesToggle;
+            checkUpdates.Unchecked += onCheckUpdatesToggle;
+            ButtonOf("CheckUpdateBtn").Click += async delegate { await CheckForUpdatesAsync(true); };
+            ButtonOf("UpdateNowBtn").Click += async delegate { await ApplyUpdateAsync(); };
+            ButtonOf("UpdateNotesBtn").Click += delegate { OpenReleasePage(updateFallbackUrl); };
+            ButtonOf("IgnoreUpdateBtn").Click += delegate { DismissOrIgnoreUpdate(); };
             ButtonOf("WishlistBtn").Click += delegate { OpenWishlistWindow(); };
             ButtonOf("ResumeWishlist").Click += delegate { engine.ResumeWishlistForMatch(); };
             UpdatePin();
@@ -528,10 +595,9 @@ namespace HexSwap
             double width, height, scale;
             WindowPlacement.ComputeLogicalSize(work.Width, work.Height, out width, out height, out scale);
             bool compact = height < 470;
-            var rows = Find<Grid>("Layout").RowDefinitions;
-            rows[0].Height = new GridLength(compact ? 40 : 46);
-            rows[1].Height = new GridLength(compact ? 90 : 118);
-            rows[3].Height = new GridLength(compact ? 93 : 103);
+            Find<RowDefinition>("TitleRow").Height = new GridLength(compact ? 40 : 46);
+            Find<RowDefinition>("SummaryRow").Height = new GridLength(compact ? 90 : 118);
+            Find<RowDefinition>("HistoryRow").Height = new GridLength(compact ? 93 : 103);
             Find<Grid>("HistoryArea").RowDefinitions[0].Height = new GridLength(compact ? 32 : 38);
             layoutHeight = height;
             UpdateEmptyMark();
@@ -540,6 +606,7 @@ namespace HexSwap
             double summaryInset = width < 430 ? 12 : 21;
             summary.Margin = new Thickness(summaryInset,0,summaryInset,0);
             Find<Border>("HistoryFrame").Padding = new Thickness(summaryInset,0,summaryInset-6,8);
+            Find<Grid>("UpdateBannerContent").Margin = width < 430 ? new Thickness(10,5,8,5) : new Thickness(18,5,14,5);
             summary.ColumnDefinitions[0].Width = new GridLength(width < 430 ? 70 : 78);
             summary.ColumnDefinitions[2].Width = new GridLength(width < 430 ? 150 : 170);
             double inset = width < 430 ? 8 : 18;
@@ -685,6 +752,398 @@ namespace HexSwap
             }));
         }
 
+        static void OpenOfficialReleaseInBrowser(string url)
+        {
+            string safeUrl = Updater.IsOfficialGitHubUrl(url) ? url : Updater.DefaultReleasesPageUrl;
+            try
+            {
+                var proc = Process.Start(new ProcessStartInfo(safeUrl) { UseShellExecute = true });
+                if (proc != null) proc.Dispose();
+            }
+            catch (Exception) { }
+        }
+
+        void OpenReleasePage(string preferredUrl)
+        {
+            string url = preferredUrl;
+            if (String.IsNullOrWhiteSpace(url) && availableUpdate != null)
+                url = availableUpdate.ReleaseUrl;
+            if (!Updater.IsOfficialGitHubUrl(url))
+                url = Updater.DefaultReleasesPageUrl;
+            if (OpenBrowser != null) OpenBrowser(url);
+        }
+
+        internal void StartAutoUpdateCheck()
+        {
+            var ignoredTask = RunAutoUpdateCheckAsync();
+            if (ignoredTask != null)
+            {
+                ignoredTask.ContinueWith(delegate { }, TaskContinuationOptions.OnlyOnFaulted);
+            }
+        }
+
+        internal async Task RunAutoUpdateCheckAsync()
+        {
+            if (windowClosed || !AutoUpdateEnabled || !options.CheckUpdates || UpdaterClient == null)
+                return;
+            var cts = updateCts;
+            if (cts == null || cts.IsCancellationRequested) return;
+            try
+            {
+                if (AutoUpdateDelayMs > 0)
+                    await Task.Delay(AutoUpdateDelayMs, cts.Token);
+            }
+            catch (OperationCanceledException) { return; }
+            catch (ObjectDisposedException) { return; }
+            if (windowClosed || !options.CheckUpdates || UpdaterClient == null) return;
+            await CheckForUpdatesAsync(false);
+        }
+
+        internal async Task CheckForUpdatesAsync(bool manual)
+        {
+            if (windowClosed || checkingUpdate || applyingUpdate) return;
+            var updater = UpdaterClient;
+            if (updater == null)
+            {
+                if (manual)
+                {
+                    availableUpdate = null;
+                    updateBannerVisible = true;
+                    updateBannerInfoOnly = true;
+                    updateBannerError = false;
+                    showUpdateProgress = false;
+                    updateBannerText = "演示模式不检查在线更新";
+                    updateFallbackUrl = Updater.DefaultReleasesPageUrl;
+                    RenderUpdateBanner();
+                    Log("演示模式不检查在线更新", false);
+                }
+                return;
+            }
+            var cts = updateCts;
+            if (cts == null || cts.IsCancellationRequested) return;
+
+            checkingUpdate = true;
+            RenderUpdateBanner();
+            UpdateCheckResult result;
+            try
+            {
+                result = await updater.CheckLatestAsync(cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                checkingUpdate = false;
+                if (!windowClosed) RenderUpdateBanner();
+                return;
+            }
+            catch (Exception)
+            {
+                result = new UpdateCheckResult
+                {
+                    Status = UpdateCheckStatus.Failed,
+                    CurrentVersion = updater.CurrentVersion,
+                    ErrorMessage = "网络连接失败"
+                };
+            }
+            checkingUpdate = false;
+            if (windowClosed) return;
+
+            if (result == null)
+            {
+                RenderUpdateBanner();
+                return;
+            }
+
+            if (result.Status == UpdateCheckStatus.UpdateAvailable && result.Latest != null)
+            {
+                bool ignored = !manual && Updater.IsSameVersionTag(options.IgnoredUpdateVersion, result.Latest.TagName);
+                if (ignored)
+                {
+                    RenderUpdateBanner();
+                    return;
+                }
+                availableUpdate = result.Latest;
+                updateFallbackUrl = result.Latest.ReleaseUrl ?? Updater.DefaultReleasesPageUrl;
+                updateBannerVisible = true;
+                updateBannerInfoOnly = false;
+                updateBannerError = false;
+                showUpdateProgress = false;
+                updateProgressPercent = 0;
+                updateBannerText = "发现新版 " + result.Latest.TagName;
+                RenderUpdateBanner();
+                Log(manual
+                    ? "发现新版本 " + result.Latest.TagName
+                    : "发现新版本 " + result.Latest.TagName + "，可在上方一键更新", false);
+                return;
+            }
+
+            if (result.Status == UpdateCheckStatus.UpToDate)
+            {
+                if (manual)
+                {
+                    string curTag = Updater.FormatVersionTag(result.CurrentVersion ?? updater.CurrentVersion);
+                    availableUpdate = null;
+                    updateFallbackUrl = Updater.DefaultReleasesPageUrl;
+                    updateBannerVisible = true;
+                    updateBannerInfoOnly = true;
+                    updateBannerError = false;
+                    showUpdateProgress = false;
+                    updateBannerText = "已是最新版 " + curTag;
+                    RenderUpdateBanner();
+                    Log("已是最新版 " + curTag, false);
+                }
+                else
+                {
+                    RenderUpdateBanner();
+                }
+                return;
+            }
+
+            if (manual)
+            {
+                string reason = String.IsNullOrWhiteSpace(result.ErrorMessage) ? "网络异常" : result.ErrorMessage;
+                availableUpdate = null;
+                updateFallbackUrl = Updater.DefaultReleasesPageUrl;
+                updateBannerVisible = true;
+                updateBannerInfoOnly = true;
+                updateBannerError = true;
+                showUpdateProgress = false;
+                updateBannerText = "检查失败（" + reason + "）";
+                RenderUpdateBanner();
+                Log("检查更新失败（" + reason + "）", true);
+            }
+            else
+            {
+                RenderUpdateBanner();
+            }
+        }
+
+        internal async Task ApplyUpdateAsync()
+        {
+            if (windowClosed || applyingUpdate || checkingUpdate || availableUpdate == null || UpdaterClient == null)
+                return;
+            var cts = updateCts;
+            if (cts == null || cts.IsCancellationRequested) return;
+
+            var targetRelease = availableUpdate;
+            var updater = UpdaterClient;
+            applyingUpdate = true;
+            updateBannerVisible = true;
+            updateBannerInfoOnly = false;
+            updateBannerError = false;
+            showUpdateProgress = true;
+            updateProgressPercent = 0;
+            updateFallbackUrl = targetRelease.ReleaseUrl ?? Updater.DefaultReleasesPageUrl;
+            updateBannerText = "正在准备更新 " + targetRelease.TagName + "…";
+            RenderUpdateBanner();
+
+            Action<UpdateProgress> reportProgress = progress => {
+                if (windowClosed || progress == null) return;
+                Action applyUi = delegate {
+                    if (windowClosed || !applyingUpdate) return;
+                    updateProgressPercent = Math.Max(0, Math.Min(100, progress.Percent));
+                    switch (progress.Stage)
+                    {
+                        case UpdateStage.CheckingPermission:
+                            updateBannerText = "正在检查目录写入权限…";
+                            break;
+                        case UpdateStage.DownloadingChecksum:
+                            updateBannerText = "正在获取 SHA-256 校验文件…";
+                            break;
+                        case UpdateStage.DownloadingBinary:
+                            updateBannerText = "正在下载 " + targetRelease.TagName + " · " + updateProgressPercent + "%";
+                            break;
+                        case UpdateStage.Verifying:
+                            updateProgressPercent = 100;
+                            updateBannerText = "正在校验 SHA-256…";
+                            break;
+                        case UpdateStage.LaunchingUpdater:
+                            updateProgressPercent = 100;
+                            updateBannerText = "校验通过，即将重启更新…";
+                            break;
+                    }
+                    RenderUpdateBanner();
+                };
+                if (window.Dispatcher.CheckAccess()) applyUi();
+                else window.Dispatcher.BeginInvoke(applyUi);
+            };
+
+            string exePath = GetCurrentExecutablePath != null ? GetCurrentExecutablePath() : "";
+            UpdateApplyResult applyResult;
+            try
+            {
+                applyResult = await updater.DownloadAndPrepareAsync(targetRelease, exePath, reportProgress, cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                applyResult = new UpdateApplyResult
+                {
+                    Status = UpdateApplyStatus.Cancelled,
+                    FallbackUrl = updateFallbackUrl
+                };
+            }
+            catch (Exception ex)
+            {
+                applyResult = new UpdateApplyResult
+                {
+                    Status = UpdateApplyStatus.Failed,
+                    ErrorMessage = ex.Message,
+                    FallbackUrl = updateFallbackUrl
+                };
+            }
+
+            if (windowClosed) return;
+            if (applyResult == null)
+            {
+                applyingUpdate = false;
+                showUpdateProgress = false;
+                updateBannerError = true;
+                updateBannerText = "更新失败：未知错误";
+                RenderUpdateBanner();
+                return;
+            }
+
+            if (!String.IsNullOrWhiteSpace(applyResult.FallbackUrl))
+                updateFallbackUrl = applyResult.FallbackUrl;
+
+            if (applyResult.Status == UpdateApplyStatus.ReadyToRestart)
+            {
+                updateBannerError = false;
+                updateProgressPercent = 100;
+                updateBannerText = "校验通过，即将重启更新…";
+                RenderUpdateBanner();
+
+                int pid = GetCurrentProcessId != null ? GetCurrentProcessId() : 0;
+                string launchErr;
+                if (updater.LaunchReplacement(exePath, applyResult.StagedPath, pid, out launchErr))
+                {
+                    Log("校验通过，即将重启并更新至 " + targetRelease.TagName, false);
+                    if (RequestAppExit != null) RequestAppExit();
+                    return;
+                }
+
+                applyingUpdate = false;
+                showUpdateProgress = false;
+                updateBannerError = true;
+                string errMsg = String.IsNullOrWhiteSpace(launchErr) ? "启动替换进程失败" : launchErr;
+                updateBannerText = "更新失败：" + errMsg;
+                RenderUpdateBanner();
+                Log(updateBannerText, true);
+                return;
+            }
+
+            applyingUpdate = false;
+            showUpdateProgress = false;
+
+            if (applyResult.Status == UpdateApplyStatus.PermissionDenied)
+            {
+                updateBannerError = true;
+                updateBannerText = String.IsNullOrWhiteSpace(applyResult.ErrorMessage)
+                    ? "当前目录无写入权限，已为你打开下载页"
+                    : applyResult.ErrorMessage;
+                RenderUpdateBanner();
+                Log(updateBannerText, true);
+                OpenReleasePage(updateFallbackUrl);
+                return;
+            }
+
+            if (applyResult.Status == UpdateApplyStatus.Cancelled)
+            {
+                updateBannerError = false;
+                updateBannerText = "发现新版 " + targetRelease.TagName;
+                RenderUpdateBanner();
+                return;
+            }
+
+            updateBannerError = true;
+            string failReason = String.IsNullOrWhiteSpace(applyResult.ErrorMessage) ? "请手动下载替换" : applyResult.ErrorMessage;
+            updateBannerText = "更新失败：" + failReason;
+            RenderUpdateBanner();
+            Log(updateBannerText, true);
+        }
+
+        void DismissOrIgnoreUpdate()
+        {
+            if (applyingUpdate) return;
+            if (!updateBannerInfoOnly && availableUpdate != null)
+            {
+                string tag = availableUpdate.TagName;
+                options.IgnoredUpdateVersion = tag;
+                Save();
+                Log("已忽略版本 " + tag + "（手动检查更新仍可查看）", false);
+                availableUpdate = null;
+            }
+            updateBannerVisible = false;
+            updateBannerInfoOnly = false;
+            updateBannerError = false;
+            showUpdateProgress = false;
+            RenderUpdateBanner();
+        }
+
+        void RenderUpdateBanner()
+        {
+            var checkBtn = ButtonOf("CheckUpdateBtn");
+            checkBtn.IsEnabled = !checkingUpdate && !applyingUpdate;
+            checkBtn.Content = checkingUpdate ? "检查中…" : "检查更新";
+
+            var banner = Find<Border>("UpdateBanner");
+            banner.Visibility = updateBannerVisible ? Visibility.Visible : Visibility.Collapsed;
+            if (!updateBannerVisible) return;
+
+            var dot = Find<Ellipse>("UpdateDot");
+            var status = Label("UpdateStatus");
+            Brush tone = updateBannerError ? Gold : (updateBannerInfoOnly || applyingUpdate ? Mint : Gold);
+            dot.Fill = tone;
+            status.Foreground = tone;
+            status.Text = updateBannerText ?? "";
+            status.ToolTip = status.Text.Length > 0 ? status.Text : null;
+
+            var nowBtn = ButtonOf("UpdateNowBtn");
+            var notesBtn = ButtonOf("UpdateNotesBtn");
+            var ignoreBtn = ButtonOf("IgnoreUpdateBtn");
+
+            if (updateBannerInfoOnly)
+            {
+                nowBtn.Visibility = Visibility.Collapsed;
+                notesBtn.Visibility = updateBannerError ? Visibility.Visible : Visibility.Collapsed;
+                notesBtn.Content = "打开发布页";
+                ignoreBtn.Visibility = Visibility.Visible;
+                ignoreBtn.Content = "关闭";
+                System.Windows.Automation.AutomationProperties.SetName(ignoreBtn, "关闭更新提示");
+            }
+            else if (applyingUpdate)
+            {
+                nowBtn.Visibility = Visibility.Visible;
+                nowBtn.IsEnabled = false;
+                nowBtn.Content = "更新中…";
+                notesBtn.Visibility = Visibility.Collapsed;
+                ignoreBtn.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                nowBtn.Visibility = Visibility.Visible;
+                nowBtn.IsEnabled = availableUpdate != null;
+                nowBtn.Content = updateBannerError ? "重试更新" : "一键更新";
+                notesBtn.Visibility = Visibility.Visible;
+                notesBtn.Content = updateBannerError ? "打开下载页" : "查看日志";
+                ignoreBtn.Visibility = Visibility.Visible;
+                ignoreBtn.Content = "忽略此版";
+                System.Windows.Automation.AutomationProperties.SetName(ignoreBtn, "忽略此版本");
+            }
+
+            var track = Find<Grid>("UpdateProgressTrack");
+            track.Visibility = showUpdateProgress ? Visibility.Visible : Visibility.Collapsed;
+            if (showUpdateProgress)
+            {
+                int pct = Math.Max(0, Math.Min(100, updateProgressPercent));
+                Find<ColumnDefinition>("UpdateProgressFillCol").Width = pct == 0
+                    ? new GridLength(0)
+                    : new GridLength(pct, GridUnitType.Star);
+                Find<ColumnDefinition>("UpdateProgressRestCol").Width = pct == 100
+                    ? new GridLength(0)
+                    : new GridLength(100 - pct, GridUnitType.Star);
+            }
+        }
+
         void Help()
         {
             MessageBox.Show(window,
@@ -697,6 +1156,7 @@ namespace HexSwap
                 "头像右下角显示剩余冷却秒数。冷却结束后点击立即换人。提前预约会在冷却后增加附加延迟（默认 120~200 毫秒，范围 0~1000 毫秒）。按回车或离开两个输入框保存。上下限相等时使用固定延迟。再次点击同一英雄可取消预约。关闭「延迟换人」后点击立即换人。两次请求至少间隔 1 秒。\n\n" +
                 "「计划延迟」在点击预约时确定。预约期间修改延迟，下次预约生效。「实际延迟」从冷却结束算到发出请求，不含初选和冷却时间。立即换人只显示结果。悬停或按 Tab 进入记录后用上下键查看全文。\n\n" +
                 "点击「心愿单」可按优先级顺序管理心愿英雄（#1 最高）。候补席中的心愿英雄始终显示金色边框与 #1/#2 顺位角标。开启「心愿单自动预约」（默认关闭）后，候补席出现更高顺位心愿英雄时会自动预约/换人，支持向上升级（如 #2 升至 #1，绝不反向降级），并始终严格优先顺位最靠前的目标；手动预约不会被覆盖，手动换人或取消自动预约后本局自动暂停，可点击「恢复本局」或待下一局自动恢复。\n\n" +
+                "软件更新：底部可开关「启动检查更新」（默认开启）或随时点击「检查更新」。检测到 GitHub Releases 新版本后，顶部提示条提供「一键更新」「查看日志」与「忽略此版」；一键更新通过标准 HTTPS 从 GitHub 官方域名下载安装包，并严格核验 PE 文件头与 SHA256SUMS.txt 校验值后安全替换重启，若目录只读或校验失败则拒绝执行并可一键打开发布页手动下载。\n\n" +
                 "英雄名称和头像自动跟随本机游戏客户端更新。读取失败时优先使用缓存，其次使用内置资料。\n\n" +
                 "若提示权限不足，请用相同权限运行客户端和工具。客户端更新可能导致连接失败。第三方自动化可能违反游戏规则，带来账号处罚风险。\n\n" +
                 "启动时添加 --demo 参数可离线试用，不会修改正式设置。\n\n" +

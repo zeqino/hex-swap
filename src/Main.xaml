@@ -176,7 +176,7 @@
  <Border BorderBrush="#304252" Background="#101821" BorderThickness="1">
   <Grid x:Name="Layout">
    <Grid.RowDefinitions>
-    <RowDefinition Height="46"/><RowDefinition Height="118"/><RowDefinition Height="*"/><RowDefinition Height="103"/>
+    <RowDefinition x:Name="TitleRow" Height="46"/><RowDefinition x:Name="SummaryRow" Height="118"/><RowDefinition x:Name="UpdateRow" Height="Auto"/><RowDefinition x:Name="BenchRow" Height="*"/><RowDefinition x:Name="HistoryRow" Height="103"/>
    </Grid.RowDefinitions>
    <Grid x:Name="TitleBar" Background="Transparent" Margin="18,0,4,0">
     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -222,7 +222,36 @@
      </Border>
     </Grid>
    </Border>
-   <Grid x:Name="BenchArea" Grid.Row="2" Margin="18,0">
+   <Border x:Name="UpdateBanner" Grid.Row="2" Visibility="Collapsed" Background="#142330" BorderBrush="#2B3B49" BorderThickness="0,0,0,1">
+    <Grid>
+     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="2"/></Grid.RowDefinitions>
+     <Grid x:Name="UpdateBannerContent" Margin="18,5,14,5">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <Grid VerticalAlignment="Center" Margin="0,0,6,0">
+       <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+       <Ellipse x:Name="UpdateDot" Width="6" Height="6" Fill="{StaticResource Gold}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+       <TextBlock x:Name="UpdateStatus" Grid.Column="1" FontSize="12" Foreground="{StaticResource Gold}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+      </Grid>
+      <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+       <Button x:Name="UpdateNowBtn" Content="一键更新" Style="{StaticResource PrimaryAction}"
+        Height="22" Padding="8,0" FontSize="11" FontWeight="Bold" Margin="0,0,4,0"
+        AutomationProperties.Name="一键更新" ToolTip="下载并校验 SHA-256 后自动替换重启"/>
+       <Button x:Name="UpdateNotesBtn" Content="查看日志" FontSize="11" Height="22" Padding="5,0" Margin="0,0,2,0"
+        AutomationProperties.Name="查看更新日志" ToolTip="在浏览器打开 GitHub Release 页面"/>
+       <Button x:Name="IgnoreUpdateBtn" Content="忽略此版" FontSize="11" Height="22" Padding="5,0"
+        AutomationProperties.Name="忽略此版本" ToolTip="忽略该版本提示（手动检查更新仍可查看）"/>
+      </StackPanel>
+     </Grid>
+     <Grid x:Name="UpdateProgressTrack" Grid.Row="1" Background="#1D3040" Visibility="Collapsed">
+      <Grid.ColumnDefinitions>
+       <ColumnDefinition x:Name="UpdateProgressFillCol" Width="0"/>
+       <ColumnDefinition x:Name="UpdateProgressRestCol" Width="*"/>
+      </Grid.ColumnDefinitions>
+      <Border Background="{StaticResource Mint}"/>
+     </Grid>
+    </Grid>
+   </Border>
+   <Grid x:Name="BenchArea" Grid.Row="3" Margin="18,0">
     <Grid.RowDefinitions><RowDefinition Height="56"/><RowDefinition/></Grid.RowDefinitions>
     <Grid Margin="3,6,3,4">
      <Grid.RowDefinitions><RowDefinition Height="28"/><RowDefinition Height="18"/></Grid.RowDefinitions>
@@ -276,11 +305,18 @@
      </Button>
     </StackPanel>
    </Grid>
-   <Border x:Name="HistoryFrame" Grid.Row="3" Background="#121D28" BorderThickness="0,1,0,0" BorderBrush="#2B3B49" Padding="21,0,15,8">
+   <Border x:Name="HistoryFrame" Grid.Row="4" Background="#121D28" BorderThickness="0,1,0,0" BorderBrush="#2B3B49" Padding="21,0,15,8">
     <Grid x:Name="HistoryArea">
      <Grid.RowDefinitions><RowDefinition Height="38"/><RowDefinition/></Grid.RowDefinitions>
      <TextBlock Text="操作记录" FontWeight="Bold" VerticalAlignment="Center"/>
-     <Button x:Name="Help" Content="使用说明" FontSize="12" HorizontalAlignment="Right" Padding="6,3"/>
+     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+      <CheckBox x:Name="CheckUpdates" Content="启动检查更新" FontSize="12" Width="118" Height="24"
+       VerticalAlignment="Center" Margin="0,0,6,0"
+       AutomationProperties.Name="启动时检查更新" ToolTip="启动后自动在后台检查 GitHub Releases 新版本"/>
+      <Button x:Name="CheckUpdateBtn" Content="检查更新" FontSize="12" Padding="6,3" Margin="0,0,2,0"
+       AutomationProperties.Name="检查更新" ToolTip="立即检查 GitHub Releases 是否有新版本"/>
+      <Button x:Name="Help" Content="使用说明" FontSize="12" Padding="6,3"/>
+     </StackPanel>
      <ScrollViewer x:Name="History" Grid.Row="1" VerticalScrollBarVisibility="Auto" Focusable="False" KeyboardNavigation.TabNavigation="Once">
       <ScrollViewer.Resources><Style TargetType="ScrollBar" BasedOn="{StaticResource VerticalScroll}"/></ScrollViewer.Resources>
       <StackPanel x:Name="Logs" KeyboardNavigation.DirectionalNavigation="Contained"/>

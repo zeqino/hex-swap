@@ -2,11 +2,11 @@
 
 国服《英雄联盟》大乱斗选人工具。在可置顶的小窗里查看候补英雄，冷却中可以预约，就绪后点击即可换人。支持海克斯大乱斗和普通大乱斗。
 
-**[下载最新版 HexSwap.exe](https://github.com/zeqino/hex-swap/releases/latest/download/HexSwap.exe)** · [v1.6.1 更新说明](https://github.com/zeqino/hex-swap/releases/tag/v1.6.1) · [SHA-256 校验文件](https://github.com/zeqino/hex-swap/releases/latest/download/SHA256SUMS.txt)
+**[下载最新版 HexSwap.exe](https://github.com/zeqino/hex-swap/releases/latest/download/HexSwap.exe)** · [v1.7.0 更新说明](https://github.com/zeqino/hex-swap/releases/tag/v1.7.0) · [SHA-256 校验文件](https://github.com/zeqino/hex-swap/releases/latest/download/SHA256SUMS.txt)
 
 Windows 免安装，下载后双击运行（支持多屏高分屏 `PerMonitorV2` 自适应）。若系统提示缺少 .NET Framework 4.8，可[下载微软运行时](https://dotnet.microsoft.com/zh-cn/download/dotnet-framework/net48)。
 
-**升级时**，先退出旧版，再替换 `HexSwap.exe`。旧版设置会自动保留，新增的「心愿单自动预约」默认关闭，避免升级后未经开启就自动换人。
+**升级时**，可以直接使用内置的「一键更新」自动下载、校验 SHA-256 并安全替换重启；也可以退出旧版后手动替换 `HexSwap.exe`。旧版设置会自动保留，新增的「心愿单自动预约」默认关闭，避免升级后未经开启就自动换人。
 
 ## 怎么用
 
@@ -107,9 +107,21 @@ Windows 免安装，下载后双击运行（支持多屏高分屏 `PerMonitorV2`
 | 手动干预与本局暂停 | 绝不覆盖或取消正在进行的**手动预约**。本局选人中一旦手动发起换人/手动预约，或手动取消心愿自动预约，工具立即将本局置为「本局心愿自动预约已暂停」；点击提示栏「恢复本局」可立即恢复，下一局进入新选人阶段也会自动恢复。 |
 | 安全规则与防刷接口保护 | 严格遵守初选阶段等待、3 秒候补冷却、附加延迟、1 秒换人节流与仅在支持的大乱斗选人阶段触发；同一候补条目若被客户端拒绝或连续报错，会自动冷却并跳过该条目，避免高频重复请求。 |
 
+## 自动检查更新与一键校验升级
+
+底部操作记录栏提供「启动检查更新」开关（默认开启）与「检查更新」按钮：
+
+- **后台自动检测**：窗口加载后约 2.5 秒在后台查询 GitHub Releases 最新正式版本（自动忽略 draft 与预发布版本）。网络异常、超时或限流时完全静默，不会弹窗打断选人；`--demo` 演示模式不会发起真实外网请求。
+- **温和提示条与操作**：检测到新版本后，窗口上方出现不抢焦点的更新提示条，提供「一键更新」「查看日志」（打开 GitHub Release 页面）与「忽略此版」（写入 `settings.json` 隐藏自动提示，手动点击「检查更新」仍可查看）。
+- **端到端安全校验与原子替换**：
+  - 使用独立标准 HTTPS 客户端（与 LCU 本地环回 TLS 配置完全隔离），严格执行系统 HTTPS 证书校验，且元数据与下载链接限定在 GitHub 官方发布域名白名单（`api.github.com`、`github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com`）；
+  - 下载前自动检测当前目录写入权限，若目录只读（如受保护目录）则立即提示并回退打开浏览器下载页；
+  - 流式下载新版本并实时显示进度，严格验证合法 Windows PE 文件头（`MZ`）、合理体积及 `SHA256SUMS.txt` 的 SHA-256 摘要，任一校验失败立即删除临时文件并拒绝执行；
+  - 校验通过后通过环境变量传递路径与 PID（无脚本源码路径拼接，彻底防止特殊字符与命令注入）执行安全替换、失败自动回滚旧版并重启至新版本，启动时顺手清理残留的 `.old` / `.tmp` 文件。
+
 ## 本地构建与测试
 
-仓库无需安装 Visual Studio，直接使用 Windows 自带的 .NET Framework 4.x 编译器即可构建（当前版本 `v1.6.1`）：
+仓库无需安装 Visual Studio，直接使用 Windows 自带的 .NET Framework 4.x 编译器即可构建（当前版本 `v1.7.0`）：
 
 - **构建发布版**：运行 `.\build.ps1`，在 `dist\HexSwap.exe` 生成单文件可执行程序（嵌入图标与 `PerMonitorV2` 清单，开启 `/warn:4`）。
 - **运行完整测试**：运行 `.\build.ps1 -Test`，编译并执行单元测试与 WPF 窗口自动化测试。测试产物全部隔离输出至 `output\`，不会覆盖 `dist\HexSwap.exe`。

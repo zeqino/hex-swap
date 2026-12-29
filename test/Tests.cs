@@ -1,10 +1,14 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Security;
 using System.Net.WebSockets;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -2706,6 +2710,502 @@ class Tests : Demo
         await TestSwapDispatchBeforeUiRefresh();
         await TestHighResolutionTimerScopeAndInjection();
         await TestChampSelectFastWsReconnectAndPollingFallback();
+        TestUpdaterOptionsAndParsing();
+        TestUpdaterUrlWhitelistAndCleanup();
+        await TestUpdaterEndToEndHttpAndVerification();
+        TestUpdaterReplacementScriptAndRollback();
+    }
+
+    static string ComputeSha256Hex(byte[] data)
+    {
+        using (var sha = SHA256.Create())
+        {
+            byte[] hash = sha.ComputeHash(data);
+            var sb = new StringBuilder(hash.Length * 2);
+            for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2"));
+            return sb.ToString();
+        }
+    }
+
+    static byte[] MakeFakePePayload(int size, byte fill)
+    {
+        byte[] data = new byte[size];
+        data[0] = 0x4D; // 'M'
+        data[1] = 0x5A; // 'Z'
+        for (int i = 2; i < data.Length; i++) data[i] = (byte)((i + fill) & 0xFF);
+        return data;
+    }
+
+    static int FindFreeTcpPort()
+    {
+        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        return port;
+    }
+
+    static void TestUpdaterOptionsAndParsing()
+    {
+        // 1. Options serialization, normalization & legacy compatibility
+        var defaults = new Options();
+        Assert(defaults.CheckUpdates && defaults.IgnoredUpdateVersion == "",
+            "Options defaults CheckUpdates=true and IgnoredUpdateVersion=\"\"");
+
+        string cfg = Path.GetTempFileName();
+        try
+        {
+            // Legacy settings without CheckUpdates / IgnoredUpdateVersion
+            File.WriteAllText(cfg, "{\"AutoAccept\":true,\"Pinned\":true}");
+            var legacy = Options.Read(cfg);
+            Assert(legacy.CheckUpdates && legacy.IgnoredUpdateVersion == "",
+                "legacy settings.json defaults CheckUpdates=true and IgnoredUpdateVersion=\"\"");
+
+            // Normalization: trim + normalize version tag
+            var custom = new Options { CheckUpdates = false, IgnoredUpdateVersion = "  V1.7.0.0  " };
+            custom.Save(cfg);
+            var loaded = Options.Read(cfg);
+            Assert(!loaded.CheckUpdates && loaded.IgnoredUpdateVersion == "v1.7.0",
+                "Options persists CheckUpdates=false and normalizes IgnoredUpdateVersion to v1.7.0");
+
+            File.WriteAllText(cfg, "{\"IgnoredUpdateVersion\":\"   \"}");
+            var blank = Options.Read(cfg);
+            Assert(blank.CheckUpdates && blank.IgnoredUpdateVersion == "",
+                "whitespace IgnoredUpdateVersion normalizes to empty string");
+
+            File.WriteAllText(cfg, "{\"IgnoredUpdateVersion\":\"1.8.2\"}");
+            var bare = Options.Read(cfg);
+            Assert(bare.IgnoredUpdateVersion == "v1.8.2",
+                "bare SemVer IgnoredUpdateVersion normalizes with v prefix");
+        }
+        finally { File.Delete(cfg); }
+
+        // 2. SemVer parsing & comparison
+        Version v;
+        string norm;
+        Assert(Updater.TryParseVersionTag("v1.7.0", out v, out norm) && v == new Version(1, 7, 0, 0) && norm == "v1.7.0",
+            "TryParseVersionTag parses v1.7.0");
+        Assert(Updater.TryParseVersionTag("1.6.1.0", out v, out norm) && v == new Version(1, 6, 1, 0) && norm == "v1.6.1",
+            "TryParseVersionTag parses 4-part 1.6.1.0");
+        Assert(Updater.TryParseVersionTag("V1.10.2.3", out v, out norm) && v == new Version(1, 10, 2, 3) && norm == "v1.10.2.3",
+            "TryParseVersionTag preserves non-zero revision");
+        Assert(!Updater.TryParseVersionTag("v1.7.0-beta.1", out v, out norm) && Updater.IsPrereleaseTag("v1.7.0-beta.1"),
+            "prerelease beta tag rejected by strict parser");
+        Assert(!Updater.TryParseVersionTag("v1.7.0-rc1", out v, out norm) && Updater.IsPrereleaseTag("v1.7.0-rc1"),
+            "prerelease rc tag rejected by strict parser");
+        Assert(!Updater.TryParseVersionTag("latest", out v, out norm) && !Updater.TryParseVersionTag("v1.7", out v, out norm) &&
+            !Updater.TryParseVersionTag("v1.7.0.0.1", out v, out norm) && !Updater.TryParseVersionTag("", out v, out norm),
+            "invalid tags rejected cleanly");
+
+        using (var updater = new Updater(new Version(1, 6, 1, 0), Updater.DefaultLatestReleaseApiUrl, null))
+        {
+            var newer = updater.ParseReleaseJson(
+                "{\"tag_name\":\"v1.7.0\",\"draft\":false,\"prerelease\":false," +
+                "\"html_url\":\"https://github.com/zeqino/hex-swap/releases/tag/v1.7.0\"," +
+                "\"assets\":[" +
+                "{\"name\":\"HexSwap.exe\",\"size\":5000000,\"browser_download_url\":\"https://github.com/zeqino/hex-swap/releases/download/v1.7.0/HexSwap.exe\"}," +
+                "{\"name\":\"SHA256SUMS.txt\",\"size\":78,\"browser_download_url\":\"https://objects.githubusercontent.com/test/SHA256SUMS.txt\"}" +
+                "]}");
+            Assert(newer.Status == UpdateCheckStatus.UpdateAvailable && newer.Latest != null &&
+                newer.Latest.TagName == "v1.7.0" && newer.Latest.Version == new Version(1, 7, 0, 0) &&
+                newer.Latest.ExeDownloadUrl.EndsWith("/HexSwap.exe") && newer.Latest.SumsDownloadUrl.EndsWith("/SHA256SUMS.txt"),
+                "ParseReleaseJson detects v1.7.0 > 1.6.1 and extracts assets");
+
+            var same = updater.ParseReleaseJson("{\"tag_name\":\"v1.6.1\",\"draft\":false,\"prerelease\":false}");
+            Assert(same.Status == UpdateCheckStatus.UpToDate, "same version reports UpToDate");
+
+            var older = updater.ParseReleaseJson("{\"tag_name\":\"v1.6.0\",\"draft\":false,\"prerelease\":false}");
+            Assert(older.Status == UpdateCheckStatus.UpToDate, "older version reports UpToDate");
+
+            var draft = updater.ParseReleaseJson("{\"tag_name\":\"v2.0.0\",\"draft\":true,\"prerelease\":false}");
+            Assert(draft.Status == UpdateCheckStatus.UpToDate, "draft release ignored");
+
+            var pre = updater.ParseReleaseJson("{\"tag_name\":\"v2.0.0\",\"draft\":false,\"prerelease\":true}");
+            Assert(pre.Status == UpdateCheckStatus.UpToDate, "prerelease flag ignored");
+
+            var preTag = updater.ParseReleaseJson("{\"tag_name\":\"v1.7.0-rc.1\",\"draft\":false,\"prerelease\":false}");
+            Assert(preTag.Status == UpdateCheckStatus.UpToDate, "prerelease tag suffix ignored");
+
+            var badTag = updater.ParseReleaseJson("{\"tag_name\":\"not-a-semver\",\"draft\":false,\"prerelease\":false}");
+            Assert(badTag.Status == UpdateCheckStatus.Failed, "invalid tag fails safely");
+
+            var evilAsset = updater.ParseReleaseJson(
+                "{\"tag_name\":\"v1.7.0\",\"draft\":false,\"prerelease\":false," +
+                "\"html_url\":\"https://github.com/zeqino/hex-swap/releases/tag/v1.7.0\"," +
+                "\"assets\":[{\"name\":\"HexSwap.exe\",\"browser_download_url\":\"https://evil.example.com/HexSwap.exe\"}]}");
+            Assert(evilAsset.Status == UpdateCheckStatus.Failed, "untrusted asset download host rejected during parse");
+        }
+
+        // 3. SHA256SUMS.txt strict parsing
+        string validHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        string upperHash = validHash.ToUpperInvariant();
+        string parsed;
+        Assert(Updater.TryParseSha256Sums(validHash + "  HexSwap.exe\n", "HexSwap.exe", out parsed) && parsed == validHash,
+            "SHA256SUMS parses standard two-space format");
+        Assert(Updater.TryParseSha256Sums(upperHash + " *HexSwap.exe\r\n", "HexSwap.exe", out parsed) && parsed == validHash,
+            "SHA256SUMS parses uppercase *HexSwap.exe format and lowercases");
+        Assert(Updater.TryParseSha256Sums("\uFEFF" + validHash + "  *./HexSwap.exe\n", "HexSwap.exe", out parsed) && parsed == validHash,
+            "SHA256SUMS parses BOM + two-space asterisk ./HexSwap.exe");
+        Assert(!Updater.TryParseSha256Sums(validHash.Substring(0, 63) + "  HexSwap.exe\n", "HexSwap.exe", out parsed),
+            "SHA256SUMS rejects 63-char hash");
+        Assert(!Updater.TryParseSha256Sums(validHash + "a  HexSwap.exe\n", "HexSwap.exe", out parsed),
+            "SHA256SUMS rejects 65-char hash");
+        Assert(!Updater.TryParseSha256Sums(new string('g', 64) + "  HexSwap.exe\n", "HexSwap.exe", out parsed),
+            "SHA256SUMS rejects non-hex characters");
+        Assert(!Updater.TryParseSha256Sums(validHash + "  Other.exe\n", "HexSwap.exe", out parsed),
+            "SHA256SUMS rejects missing HexSwap.exe entry");
+        Assert(!Updater.TryParseSha256Sums(validHash + "  sub/HexSwap.exe\n", "HexSwap.exe", out parsed),
+            "SHA256SUMS rejects subdirectory path mismatch");
+        Assert(!Updater.TryParseSha256Sums(
+            validHash + "  HexSwap.exe\n" + new string('f', 64) + "  HexSwap.exe\n", "HexSwap.exe", out parsed),
+            "SHA256SUMS rejects conflicting duplicate entries");
+    }
+
+    static void TestUpdaterUrlWhitelistAndCleanup()
+    {
+        // HTTPS + official GitHub hosts whitelist
+        Assert(Updater.IsOfficialGitHubUrl("https://api.github.com/repos/zeqino/hex-swap/releases/latest"),
+            "whitelist accepts api.github.com");
+        Assert(Updater.IsOfficialGitHubUrl("https://github.com/zeqino/hex-swap/releases/download/v1.7.0/HexSwap.exe"),
+            "whitelist accepts github.com");
+        Assert(Updater.IsOfficialGitHubUrl("https://objects.githubusercontent.com/github-production-release-asset/123"),
+            "whitelist accepts objects.githubusercontent.com");
+        Assert(Updater.IsOfficialGitHubUrl("https://release-assets.githubusercontent.com/assets/123"),
+            "whitelist accepts release-assets.githubusercontent.com");
+
+        Assert(!Updater.IsOfficialGitHubUrl("http://github.com/zeqino/hex-swap/releases/latest"),
+            "whitelist rejects http://");
+        Assert(!Updater.IsOfficialGitHubUrl("http://api.github.com/repos/zeqino/hex-swap/releases/latest"),
+            "whitelist rejects http:// api.github.com");
+        Assert(!Updater.IsOfficialGitHubUrl("https://evil.com/HexSwap.exe"),
+            "whitelist rejects non-official domain");
+        Assert(!Updater.IsOfficialGitHubUrl("https://github.com.evil.com/HexSwap.exe"),
+            "whitelist rejects lookalike suffix domain");
+        Assert(!Updater.IsOfficialGitHubUrl("https://github.com:8443/HexSwap.exe"),
+            "whitelist rejects non-default port");
+        Assert(!Updater.IsOfficialGitHubUrl("https://github.com@evil.com/HexSwap.exe"),
+            "whitelist rejects userinfo spoofing");
+        Assert(!Updater.IsOfficialGitHubUrl("file:///C:/Windows/notepad.exe"),
+            "whitelist rejects file:// scheme");
+
+        // Startup residual cleanup
+        string dir = Path.Combine(Path.GetTempPath(), "HexSwapCleanup_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string exe = Path.Combine(dir, "HexSwap.exe");
+            string oldFile = Path.Combine(dir, "HexSwap.exe.old");
+            string tmp1 = Path.Combine(dir, "HexSwap.exe.update.abc123.tmp");
+            string tmp2 = Path.Combine(dir, "HexSwap.exe.writecheck.def456.tmp");
+            string keep = Path.Combine(dir, "notes.txt");
+            File.WriteAllText(exe, "exe");
+            File.WriteAllText(oldFile, "old");
+            File.WriteAllText(tmp1, "tmp1");
+            File.WriteAllText(tmp2, "tmp2");
+            File.WriteAllText(keep, "keep");
+
+            Updater.CleanupResidualFiles(exe);
+            Assert(File.Exists(exe) && File.Exists(keep) &&
+                !File.Exists(oldFile) && !File.Exists(tmp1) && !File.Exists(tmp2),
+                "CleanupResidualFiles deletes .old and .update/.writecheck .tmp while preserving exe and other files");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch (Exception) { }
+        }
+    }
+
+    static async Task TestUpdaterEndToEndHttpAndVerification()
+    {
+        int port = FindFreeTcpPort();
+        string baseUrl = "http://127.0.0.1:" + port + "/";
+        Uri testOrigin = new Uri(baseUrl);
+
+        byte[] goodPe = MakeFakePePayload(72 * 1024, 17);
+        string goodHash = ComputeSha256Hex(goodPe);
+
+        byte[] nonPe = new byte[72 * 1024];
+        nonPe[0] = 0x50; nonPe[1] = 0x4B; // PK (not MZ)
+        string nonPeHash = ComputeSha256Hex(nonPe);
+
+        byte[] tinyPe = MakeFakePePayload(1024, 3);
+        string tinyHash = ComputeSha256Hex(tinyPe);
+
+        string capturedUserAgent = null;
+        int binaryDownloadHits = 0;
+
+        using (var server = new HttpListener())
+        {
+            server.Prefixes.Add(baseUrl);
+            server.Start();
+            var serverCts = new CancellationTokenSource();
+            var loopTask = Task.Run(async () => {
+                while (!serverCts.IsCancellationRequested)
+                {
+                    HttpListenerContext ctx;
+                    try { ctx = await server.GetContextAsync(); }
+                    catch (Exception) { break; }
+                    try
+                    {
+                        string path = ctx.Request.Url.AbsolutePath;
+                        if (path == "/releases/latest")
+                        {
+                            capturedUserAgent = ctx.Request.Headers["User-Agent"];
+                            string json =
+                                "{\"tag_name\":\"v1.7.0\",\"draft\":false,\"prerelease\":false," +
+                                "\"html_url\":\"https://github.com/zeqino/hex-swap/releases/tag/v1.7.0\"," +
+                                "\"assets\":[" +
+                                "{\"name\":\"HexSwap.exe\",\"size\":" + goodPe.Length + ",\"browser_download_url\":\"" + baseUrl + "good/HexSwap.exe\"}," +
+                                "{\"name\":\"SHA256SUMS.txt\",\"size\":78,\"browser_download_url\":\"" + baseUrl + "good/SHA256SUMS.txt\"}" +
+                                "]}";
+                            byte[] body = Encoding.UTF8.GetBytes(json);
+                            ctx.Response.ContentType = "application/json";
+                            ctx.Response.ContentLength64 = body.Length;
+                            await ctx.Response.OutputStream.WriteAsync(body, 0, body.Length);
+                        }
+                        else if (path == "/good/SHA256SUMS.txt")
+                        {
+                            byte[] body = Encoding.UTF8.GetBytes(goodHash + "  HexSwap.exe\n");
+                            ctx.Response.ContentLength64 = body.Length;
+                            await ctx.Response.OutputStream.WriteAsync(body, 0, body.Length);
+                        }
+                        else if (path == "/good/HexSwap.exe")
+                        {
+                            binaryDownloadHits++;
+                            ctx.Response.ContentLength64 = goodPe.Length;
+                            await ctx.Response.OutputStream.WriteAsync(goodPe, 0, goodPe.Length);
+                        }
+                        else if (path == "/badhash/SHA256SUMS.txt")
+                        {
+                            byte[] body = Encoding.UTF8.GetBytes(new string('0', 64) + "  HexSwap.exe\n");
+                            ctx.Response.ContentLength64 = body.Length;
+                            await ctx.Response.OutputStream.WriteAsync(body, 0, body.Length);
+                        }
+                        else if (path == "/nonpe/SHA256SUMS.txt")
+                        {
+                            byte[] body = Encoding.UTF8.GetBytes(nonPeHash + "  HexSwap.exe\n");
+                            ctx.Response.ContentLength64 = body.Length;
+                            await ctx.Response.OutputStream.WriteAsync(body, 0, body.Length);
+                        }
+                        else if (path == "/nonpe/HexSwap.exe")
+                        {
+                            ctx.Response.ContentLength64 = nonPe.Length;
+                            await ctx.Response.OutputStream.WriteAsync(nonPe, 0, nonPe.Length);
+                        }
+                        else if (path == "/tiny/SHA256SUMS.txt")
+                        {
+                            byte[] body = Encoding.UTF8.GetBytes(tinyHash + "  HexSwap.exe\n");
+                            ctx.Response.ContentLength64 = body.Length;
+                            await ctx.Response.OutputStream.WriteAsync(body, 0, body.Length);
+                        }
+                        else if (path == "/tiny/HexSwap.exe")
+                        {
+                            ctx.Response.ContentLength64 = tinyPe.Length;
+                            await ctx.Response.OutputStream.WriteAsync(tinyPe, 0, tinyPe.Length);
+                        }
+                        else
+                        {
+                            ctx.Response.StatusCode = 404;
+                        }
+                    }
+                    finally
+                    {
+                        try { ctx.Response.OutputStream.Close(); } catch (Exception) { }
+                    }
+                }
+            });
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "HexSwapE2E_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            string targetExe = Path.Combine(tempDir, "HexSwap.exe");
+            File.WriteAllBytes(targetExe, MakeFakePePayload(70 * 1024, 1));
+
+            try
+            {
+                using (var updater = new Updater(new Version(1, 6, 1, 0), baseUrl + "releases/latest", testOrigin))
+                {
+                    // 1. Check latest & verify User-Agent
+                    var check = await updater.CheckLatestAsync(CancellationToken.None);
+                    Assert(check.Status == UpdateCheckStatus.UpdateAvailable && check.Latest != null &&
+                        check.Latest.TagName == "v1.7.0" && capturedUserAgent == "HexSwap/1.6.1",
+                        "local HttpListener check returns v1.7.0 with User-Agent HexSwap/1.6.1");
+
+                    // 2. Happy path: download, report progress, verify PE + SHA-256, stage on disk
+                    var stages = new List<UpdateStage>();
+                    var percents = new List<int>();
+                    var okRes = await updater.DownloadAndPrepareAsync(check.Latest, targetExe, p => {
+                        stages.Add(p.Stage);
+                        if (p.Stage == UpdateStage.DownloadingBinary) percents.Add(p.Percent);
+                    }, CancellationToken.None);
+                    Assert(okRes.Status == UpdateApplyStatus.ReadyToRestart &&
+                        !String.IsNullOrEmpty(okRes.StagedPath) && File.Exists(okRes.StagedPath) &&
+                        File.ReadAllBytes(okRes.StagedPath).SequenceEqual(goodPe) &&
+                        stages.Contains(UpdateStage.DownloadingChecksum) &&
+                        stages.Contains(UpdateStage.DownloadingBinary) &&
+                        stages.Contains(UpdateStage.Verifying) &&
+                        percents.Any(p => p == 100),
+                        "end-to-end download verifies PE header + SHA-256 and stages verified file");
+                    File.Delete(okRes.StagedPath);
+
+                    // 3. SHA-256 mismatch rejects and deletes temp file immediately
+                    var badHashRelease = new UpdateInfo
+                    {
+                        TagName = "v1.7.0",
+                        Version = new Version(1, 7, 0, 0),
+                        ReleaseUrl = "https://github.com/zeqino/hex-swap/releases/tag/v1.7.0",
+                        ExeDownloadUrl = baseUrl + "good/HexSwap.exe",
+                        SumsDownloadUrl = baseUrl + "badhash/SHA256SUMS.txt"
+                    };
+                    var badHashRes = await updater.DownloadAndPrepareAsync(badHashRelease, targetExe, null, CancellationToken.None);
+                    Assert(badHashRes.Status == UpdateApplyStatus.Failed &&
+                        badHashRes.ErrorMessage.Contains("SHA-256") &&
+                        Directory.GetFiles(tempDir, "*.tmp").Length == 0,
+                        "SHA-256 mismatch rejects update and cleans up staged temp file");
+
+                    // 4. Non-PE file (even with matching SHA-256) rejects and cleans up temp file
+                    var nonPeRelease = new UpdateInfo
+                    {
+                        TagName = "v1.7.0",
+                        Version = new Version(1, 7, 0, 0),
+                        ReleaseUrl = "https://github.com/zeqino/hex-swap/releases/tag/v1.7.0",
+                        ExeDownloadUrl = baseUrl + "nonpe/HexSwap.exe",
+                        SumsDownloadUrl = baseUrl + "nonpe/SHA256SUMS.txt"
+                    };
+                    var nonPeRes = await updater.DownloadAndPrepareAsync(nonPeRelease, targetExe, null, CancellationToken.None);
+                    Assert(nonPeRes.Status == UpdateApplyStatus.Failed &&
+                        nonPeRes.ErrorMessage.Contains("PE") &&
+                        Directory.GetFiles(tempDir, "*.tmp").Length == 0,
+                        "non-PE payload rejected even with matching SHA-256 and temp file cleaned");
+
+                    // 5. Undersized PE (<= 64 KB) rejected and cleaned
+                    var tinyRelease = new UpdateInfo
+                    {
+                        TagName = "v1.7.0",
+                        Version = new Version(1, 7, 0, 0),
+                        ReleaseUrl = "https://github.com/zeqino/hex-swap/releases/tag/v1.7.0",
+                        ExeDownloadUrl = baseUrl + "tiny/HexSwap.exe",
+                        SumsDownloadUrl = baseUrl + "tiny/SHA256SUMS.txt"
+                    };
+                    var tinyRes = await updater.DownloadAndPrepareAsync(tinyRelease, targetExe, null, CancellationToken.None);
+                    Assert(tinyRes.Status == UpdateApplyStatus.Failed &&
+                        Directory.GetFiles(tempDir, "*.tmp").Length == 0,
+                        "undersized binary (<= 64 KB) rejected and temp file cleaned");
+
+                    // 6. Read-only directory pre-check fails fast with PermissionDenied and never downloads binary
+                    int hitsBefore = binaryDownloadHits;
+                    string roDir = Path.Combine(tempDir, "readonly_dir");
+                    Directory.CreateDirectory(roDir);
+                    FileSystemAccessRule denyRule = null;
+                    try
+                    {
+                        using (var id = WindowsIdentity.GetCurrent())
+                        {
+                            denyRule = new FileSystemAccessRule(
+                                id.User,
+                                FileSystemRights.CreateFiles | FileSystemRights.WriteData,
+                                AccessControlType.Deny);
+                            var acl = Directory.GetAccessControl(roDir);
+                            acl.AddAccessRule(denyRule);
+                            Directory.SetAccessControl(roDir, acl);
+                        }
+                        var roRes = await updater.DownloadAndPrepareAsync(
+                            check.Latest, Path.Combine(roDir, "HexSwap.exe"), null, CancellationToken.None);
+                        Assert(roRes.Status == UpdateApplyStatus.PermissionDenied &&
+                            roRes.FallbackUrl == "https://github.com/zeqino/hex-swap/releases/tag/v1.7.0" &&
+                            binaryDownloadHits == hitsBefore,
+                            "read-only directory pre-check returns PermissionDenied with fallback URL without downloading");
+                    }
+                    finally
+                    {
+                        if (denyRule != null)
+                        {
+                            try
+                            {
+                                var acl = Directory.GetAccessControl(roDir);
+                                acl.RemoveAccessRule(denyRule);
+                                Directory.SetAccessControl(roDir, acl);
+                            }
+                            catch (Exception) { }
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                serverCts.Cancel();
+                try { server.Stop(); } catch (Exception) { }
+                try { loopTask.Wait(2000); } catch (Exception) { }
+                serverCts.Dispose();
+                try { Directory.Delete(tempDir, true); } catch (Exception) { }
+            }
+        }
+    }
+
+    static void TestUpdaterReplacementScriptAndRollback()
+    {
+        // 1. Replacement script contains zero interpolated paths/PID (injection-proof)
+        string trickyRoot = Path.Combine(Path.GetTempPath(), "HexSwap & '测试' [1]; $(calc)_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(trickyRoot);
+        try
+        {
+            string target = Path.Combine(trickyRoot, "HexSwap.exe");
+            string staged = Path.Combine(trickyRoot, "HexSwap.exe.update.1234.tmp");
+            string backup = target + ".old";
+            string scriptPath = Path.Combine(Path.GetTempPath(), "HexSwap-test-upd-" + Guid.NewGuid().ToString("N") + ".ps1");
+
+            string script = Updater.BuildReplacementScript();
+            Assert(script.Contains("$env:HEXSWAP_PID") && script.Contains("$env:HEXSWAP_TARGET") &&
+                script.Contains("$env:HEXSWAP_STAGED") && script.Contains("$env:HEXSWAP_BACKUP") &&
+                !script.Contains(trickyRoot) && !script.Contains(target) && !script.Contains(staged),
+                "replacement script uses environment variables exclusively with zero path interpolation");
+
+            byte[] oldBytes = MakeFakePePayload(70 * 1024, 11);
+            byte[] newBytes = MakeFakePePayload(74 * 1024, 22);
+            File.WriteAllBytes(target, oldBytes);
+            File.WriteAllBytes(staged, newBytes);
+            File.WriteAllText(scriptPath, script, new UTF8Encoding(false));
+
+            var psi = Updater.CreateReplacementStartInfo(scriptPath, target, staged, backup, 0, true);
+            Assert(!psi.UseShellExecute && psi.CreateNoWindow &&
+                psi.EnvironmentVariables["HEXSWAP_TARGET"] == target &&
+                psi.EnvironmentVariables["HEXSWAP_STAGED"] == staged &&
+                psi.EnvironmentVariables["HEXSWAP_BACKUP"] == backup &&
+                psi.EnvironmentVariables["HEXSWAP_PID"] == "0",
+                "CreateReplacementStartInfo populates ProcessStartInfo.EnvironmentVariables safely");
+
+            using (var proc = Process.Start(psi))
+            {
+                Assert(proc.WaitForExit(15000) && proc.ExitCode == 0,
+                    "atomic replacement script succeeds on path with spaces, &, quotes, brackets, and Chinese chars");
+            }
+            Assert(File.Exists(target) && File.ReadAllBytes(target).SequenceEqual(newBytes) &&
+                !File.Exists(staged) && !File.Exists(backup) && !File.Exists(scriptPath),
+                "atomic replacement swaps binary and cleans up staged, backup, and self script");
+
+            // 2. Rollback verification: lock staged file so Step 3 fails after Step 2 moved old binary to backup
+            string rbScript = Path.Combine(Path.GetTempPath(), "HexSwap-test-rb-" + Guid.NewGuid().ToString("N") + ".ps1");
+            File.WriteAllBytes(target, oldBytes);
+            File.WriteAllBytes(staged, newBytes);
+            File.WriteAllText(rbScript, script, new UTF8Encoding(false));
+
+            int rollbackExit;
+            using (var lockStaged = new FileStream(staged, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var rbPsi = Updater.CreateReplacementStartInfo(rbScript, target, staged, backup, 0, true);
+                using (var proc = Process.Start(rbPsi))
+                {
+                    Assert(proc.WaitForExit(15000), "rollback script exits promptly on locked staged file");
+                    rollbackExit = proc.ExitCode;
+                }
+            }
+            Assert(rollbackExit == 5 && File.Exists(target) && File.ReadAllBytes(target).SequenceEqual(oldBytes) &&
+                !File.Exists(backup) && !File.Exists(rbScript),
+                "failed staged move rolls back original executable from backup and removes self script");
+        }
+        finally
+        {
+            try { Directory.Delete(trickyRoot, true); } catch (Exception) { }
+        }
     }
 
     static void Main(string[] args)
