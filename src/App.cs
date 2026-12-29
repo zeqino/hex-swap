@@ -25,8 +25,8 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("海克斯秒换")]
 [assembly: AssemblyProduct("HexSwap")]
-[assembly: AssemblyVersion("1.8.0.0")]
-[assembly: AssemblyFileVersion("1.8.0.0")]
+[assembly: AssemblyVersion("1.8.1.0")]
+[assembly: AssemblyFileVersion("1.8.1.0")]
 
 namespace HexSwap
 {
@@ -360,7 +360,9 @@ namespace HexSwap
             ButtonOf("Launch").Click += async delegate { await StartLeague(); };
             ButtonOf("Minimize").Click += delegate { SetMoreMenuOpen(false); window.WindowState=WindowState.Minimized; };
             ButtonOf("MoreBtn").Click += delegate { SetMoreMenuOpen(!IsMoreMenuOpen); };
+            ButtonOf("AutoStatusBtn").Click += delegate { SetMoreMenuOpen(true); };
             Find<Border>("MoreMenuBackdrop").MouseLeftButtonDown += delegate { SetMoreMenuOpen(false); };
+            ButtonOf("CancelReturn").Click += delegate { Find<CheckBox>("AutoReturn").IsChecked = false; };
             ButtonOf("UpdateBadgeBtn").Click += delegate { ToggleUpdateBannerFromBadge(); };
             var pin = Find<ToggleButton>("Pin");
             pin.IsChecked = options.Pinned;
@@ -485,8 +487,8 @@ namespace HexSwap
             layer.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
             if (open)
             {
-                var checkUpdates = Find<CheckBox>("CheckUpdates");
-                checkUpdates.Focus();
+                var firstItem = Find<CheckBox>("AutoAccept");
+                firstItem.Focus();
             }
             else if (layer.IsKeyboardFocusWithin)
             {
@@ -821,7 +823,7 @@ namespace HexSwap
             double rail = narrow ? 12 : 20;
 
             Find<RowDefinition>("TitleRow").Height = new GridLength(compact ? 40 : 46);
-            Find<RowDefinition>("SummaryRow").Height = new GridLength(compact ? 90 : 118);
+            Find<RowDefinition>("SummaryRow").Height = new GridLength(compact ? 84 : 100);
             Find<RowDefinition>("HistoryRow").Height = new GridLength(compact ? 93 : 103);
             Find<Grid>("HistoryArea").RowDefinitions[0].Height = new GridLength(compact ? 30 : 34);
             layoutHeight = height;
@@ -839,11 +841,13 @@ namespace HexSwap
 
             var summary = Find<Grid>("Summary");
             summary.Margin = new Thickness(rail, 0, rail, 0);
-            summary.ColumnDefinitions[0].Width = new GridLength(narrow ? 70 : 78);
-            summary.ColumnDefinitions[2].Width = new GridLength(narrow ? 150 : 170);
-            ButtonOf("CreateLobby").Height = compact ? 24 : 27;
-            Find<CheckBox>("AutoAccept").Height = compact ? 25 : 29;
-            Find<CheckBox>("AutoReturn").Height = compact ? 25 : 29;
+            summary.ColumnDefinitions[0].Width = new GridLength(narrow ? 72 : 78);
+            Find<StackPanel>("SummaryInfo").Margin = narrow ? new Thickness(0, 0, 8, 0) : new Thickness(0, 0, 12, 0);
+            var createBtn = ButtonOf("CreateLobby");
+            createBtn.Height = compact ? 28 : 32;
+            createBtn.MinWidth = narrow ? 96 : 112;
+            createBtn.Padding = narrow ? new Thickness(10, 0, 10, 0) : new Thickness(14, 0, 14, 0);
+            createBtn.FontSize = narrow ? 12 : 13;
 
             Find<Grid>("BenchArea").Margin = new Thickness(rail, 0, rail, 0);
             Label("Count").Margin = narrow ? new Thickness(5, 0, 5, 0) : new Thickness(6, 0, 8, 0);
@@ -856,7 +860,23 @@ namespace HexSwap
             Find<Border>("UpdateBanner").Margin = narrow || compact
                 ? new Thickness(8, 0, 8, 0)
                 : new Thickness(12, 0, 12, 0);
-            Find<Border>("MoreMenu").Margin = new Thickness(0, compact ? 36 : 42, narrow ? 6 : 10, 0);
+
+            var moreMenu = Find<Border>("MoreMenu");
+            moreMenu.Width = narrow ? 208 : 216;
+            moreMenu.Padding = compact ? new Thickness(6, 4, 6, 4) : new Thickness(6);
+            double menuTop = compact ? 36 : 42;
+            double menuBottom = compact ? 8 : 10;
+            moreMenu.Margin = new Thickness(0, menuTop, narrow ? 6 : 10, menuBottom);
+            moreMenu.MaxHeight = Math.Max(160, height - menuTop - menuBottom - 2);
+            double menuItemH = compact ? 26 : 28;
+            Find<CheckBox>("AutoAccept").Height = menuItemH;
+            Find<CheckBox>("AutoReturn").Height = menuItemH;
+            Find<CheckBox>("CheckUpdates").Height = menuItemH;
+            ButtonOf("CheckUpdateBtn").Height = menuItemH;
+            ButtonOf("Help").Height = menuItemH;
+            var divMargin = compact ? new Thickness(4, 3, 4, 3) : new Thickness(4, 5, 4, 5);
+            Find<Border>("MenuDivider1").Margin = divMargin;
+            Find<Border>("MenuDivider2").Margin = divMargin;
 
             RenderUpdateBanner();
             ((FrameworkElement)window.Content).LayoutTransform = scale < 1 ? new ScaleTransform(scale,scale) : Transform.Identity;
@@ -926,6 +946,29 @@ namespace HexSwap
             helpWindow = help;
             help.Show();
             return help;
+        }
+
+        void UpdateAutoStatusUi()
+        {
+            var btn = ButtonOf("AutoStatusBtn");
+            var text = Label("AutoStatusText");
+            bool accept = options.AutoAccept;
+            bool ret = options.AutoReturn;
+            if (!accept && !ret)
+            {
+                btn.Visibility = Visibility.Collapsed;
+                text.Text = "";
+                AutomationProperties.SetName(btn, "自动化设置");
+                return;
+            }
+            string summary = accept && ret
+                ? "已开：自动接受 · 自动回房"
+                : accept ? "已开：自动接受" : "已开：自动回房";
+            bool changed = text.Text != summary;
+            text.Text = summary;
+            btn.Visibility = Visibility.Visible;
+            AutomationProperties.SetName(btn, summary + "，点击打开自动化设置");
+            if (changed) RaiseLiveRegion(text);
         }
 
         void UpdateWishlistUi()
@@ -1568,7 +1611,9 @@ namespace HexSwap
 
         void UpdateEmptyMark()
         {
-            double minimum = ButtonOf("Launch").Visibility == Visibility.Visible ? 510 : 480;
+            bool hasAction = ButtonOf("Launch").Visibility == Visibility.Visible ||
+                ButtonOf("CancelReturn").Visibility == Visibility.Visible;
+            double minimum = hasAction ? 510 : 480;
             Find<Grid>("EmptyMark").Visibility = layoutHeight < minimum ? Visibility.Collapsed : Visibility.Visible;
         }
 
@@ -1606,15 +1651,19 @@ namespace HexSwap
 
         void DescribeReturn()
         {
+            bool canCancel = engine.ReturnState == ReturnStatus.Waiting ||
+                engine.ReturnState == ReturnStatus.AwaitingResults;
+            ButtonOf("CancelReturn").Visibility = canCancel ? Visibility.Visible : Visibility.Collapsed;
+            UpdateEmptyMark();
             switch (engine.ReturnState)
             {
                 case ReturnStatus.Waiting:
                     int seconds = engine.ReturnSeconds;
                     Empty(seconds>0 ? seconds+" 秒后自动返回房间" : "正在确认结算状态…",
-                        "关闭「自动返回房间」可取消本次返回");
+                        "点击下方按钮或在设置中关闭「自动返回房间」可取消本次返回");
                     break;
                 case ReturnStatus.Sending: Empty("正在请求返回房间…","请稍候"); break;
-                case ReturnStatus.AwaitingResults: Empty("等待战绩页重试回房","关闭「自动返回房间」可取消重试"); break;
+                case ReturnStatus.AwaitingResults: Empty("等待战绩页重试回房","点击下方按钮或在设置中关闭「自动返回房间」可取消重试"); break;
                 case ReturnStatus.Requested: Empty("已请求返回房间","请在客户端确认返回结果"); break;
                 case ReturnStatus.Failed: Empty("自动返回房间失败","请在客户端手动返回房间"); break;
                 default:
@@ -1641,6 +1690,7 @@ namespace HexSwap
             bool starting = requestingLaunch || launchDeadline != 0;
             ButtonOf("Launch").Visibility = engine.Error == -1 && LaunchGame != null && !starting
                 ? Visibility.Visible : Visibility.Collapsed;
+            ButtonOf("CancelReturn").Visibility = Visibility.Collapsed;
             ButtonOf("CreateLobby").IsEnabled = engine.CanCreateLobby;
             UpdateEmptyMark();
             var reason = Label("Reason");
@@ -1832,6 +1882,7 @@ namespace HexSwap
                 lastPollingFallback = pollingFallback;
             }
             UpdatePin();
+            UpdateAutoStatusUi();
             UpdateWishlistUi();
             Describe();
             if (previousHero!=engine.Current)
