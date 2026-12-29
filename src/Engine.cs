@@ -270,6 +270,61 @@ namespace HexSwap
             placed = new PixelRect(clampedX, clampedY, clampedX + physW, clampedY + physH);
             return true;
         }
+
+        public static bool ResolveChild(double preferredWidthDip, double preferredHeightDip,
+            double minWidthDip, double minHeightDip, PixelRect ownerRect, MonitorBounds[] monitors,
+            out MonitorBounds target, out double unscaledWidth, out double unscaledHeight,
+            out double scale, out PixelRect placed)
+        {
+            target = default(MonitorBounds);
+            unscaledWidth = preferredWidthDip;
+            unscaledHeight = preferredHeightDip;
+            scale = 1.0;
+            placed = default(PixelRect);
+            if (monitors == null || monitors.Length == 0) return false;
+
+            double centerX = (ownerRect.Left + ownerRect.Right) / 2.0;
+            double centerY = (ownerRect.Top + ownerRect.Bottom) / 2.0;
+            int bestIndex = -1;
+            double bestDistSq = double.PositiveInfinity;
+            for (int i = 0; i < monitors.Length; i++)
+            {
+                var work = monitors[i].WorkArea;
+                if (work.Width <= 0 || work.Height <= 0) continue;
+                double nx = Math.Max(work.Left, Math.Min(centerX, work.Right - 1));
+                double ny = Math.Max(work.Top, Math.Min(centerY, work.Bottom - 1));
+                double dx = centerX - nx;
+                double dy = centerY - ny;
+                double distSq = dx * dx + dy * dy;
+                if (distSq < bestDistSq)
+                {
+                    bestDistSq = distSq;
+                    bestIndex = i;
+                }
+            }
+            if (bestIndex < 0) return false;
+
+            target = monitors[bestIndex];
+            double workW = target.WorkArea.Width * 96.0 / target.DpiX;
+            double workH = target.WorkArea.Height * 96.0 / target.DpiY;
+            double availW = Math.Max(1.0, workW - 16.0);
+            double availH = Math.Max(1.0, workH - 16.0);
+            scale = Math.Min(1.0, Math.Min(availW / minWidthDip, availH / minHeightDip));
+            if (scale <= 0 || double.IsNaN(scale) || double.IsInfinity(scale)) scale = 1.0;
+            unscaledWidth = Math.Min(preferredWidthDip, availW / scale);
+            unscaledHeight = Math.Min(preferredHeightDip, availH / scale);
+
+            int physW = Math.Max(1, (int)Math.Round(unscaledWidth * scale * target.DpiX / 96.0));
+            int physH = Math.Max(1, (int)Math.Round(unscaledHeight * scale * target.DpiY / 96.0));
+            double desiredLeft = centerX - physW / 2.0;
+            double desiredTop = centerY - physH / 2.0;
+            double maxLeft = Math.Max(target.WorkArea.Left, target.WorkArea.Right - physW);
+            double maxTop = Math.Max(target.WorkArea.Top, target.WorkArea.Bottom - physH);
+            int clampedX = (int)Math.Round(Math.Max(target.WorkArea.Left, Math.Min(desiredLeft, maxLeft)));
+            int clampedY = (int)Math.Round(Math.Max(target.WorkArea.Top, Math.Min(desiredTop, maxTop)));
+            placed = new PixelRect(clampedX, clampedY, clampedX + physW, clampedY + physH);
+            return true;
+        }
     }
 
     internal enum ReturnStatus { Idle, Waiting, Sending, AwaitingResults, Requested, Failed }

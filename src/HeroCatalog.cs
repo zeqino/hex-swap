@@ -29,6 +29,7 @@ namespace HexSwap
         readonly Dictionary<int,DateTime> nextFetch = new Dictionary<int,DateTime>();
         readonly string directory;
         int[] bundledIds;
+        HeroEntry[] cachedAllHeroes;
         IHeroAssets source;
         DateTime nextSummary;
         int generation;
@@ -95,12 +96,14 @@ namespace HexSwap
 
         public HeroEntry[] AllHeroes()
         {
+            if (cachedAllHeroes != null) return cachedAllHeroes;
             var idSet = new HashSet<int>(GetBundledIds());
             foreach (int id in names.Keys)
                 if (id > 0) idSet.Add(id);
-            return idSet.OrderBy(id => id)
+            cachedAllHeroes = idSet.OrderBy(id => id)
                 .Select(id => new HeroEntry { Id = id, Name = Name(id), Title = Title(id) })
                 .ToArray();
+            return cachedAllHeroes;
         }
 
         public HeroEntry[] Search(string query)
@@ -108,7 +111,11 @@ namespace HexSwap
             var all = AllHeroes();
             if (String.IsNullOrWhiteSpace(query)) return all;
             string q = query.Trim();
-            string numQ = q.StartsWith("#", StringComparison.Ordinal) ? q.Substring(1).Trim() : q;
+            string numQ = q;
+            if (numQ.StartsWith("#", StringComparison.Ordinal))
+                numQ = numQ.Substring(1).Trim();
+            else if (numQ.StartsWith("ID", StringComparison.OrdinalIgnoreCase))
+                numQ = numQ.Substring(2).Trim();
             var scored = new List<Tuple<int, HeroEntry>>();
             foreach (var hero in all)
             {
@@ -145,6 +152,7 @@ namespace HexSwap
                 names[hero.id] = hero;
                 changed = true;
             }
+            if (changed) cachedAllHeroes = null;
             return changed;
         }
 
