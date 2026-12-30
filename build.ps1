@@ -144,7 +144,7 @@ try {
 } finally { $writer.Close() }
 $wpf = @('PresentationCore','PresentationFramework','WindowsBase') | ForEach-Object { "/r:$fx\WPF\$_.dll" }
 $wpf += @('/r:System.Windows.Forms.dll','/r:System.Drawing.dll','src\FocusCue.cs','src\HeroCatalog.cs','src\WishlistWindow.cs','src\HelpWindow.cs','src\FloatingWindow.cs','src\FloatingHost.cs','/resource:src\Floating.xaml,Floating.xaml',
-  '/win32icon:output\HexSwap.ico',$manifestArg)
+  '/resource:data\tencent-hero-aliases.json,HeroAliases.json','/win32icon:output\HexSwap.ico',$manifestArg)
 $appOut = Join-Path $outDir 'HexSwap.exe'
 & $csc /target:winexe "/out:$appOut" @common @wpf /r:System.Xaml.dll /resource:output\Heroes.resources,Heroes.resources /resource:src\Main.xaml,Main.xaml src\App.cs
 if ($LASTEXITCODE) { throw 'App compilation failed' }

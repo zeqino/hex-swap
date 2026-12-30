@@ -49,7 +49,8 @@ namespace HexSwap
 
         sealed class RowButtons
         {
-            public Button Top, Up, Down, Delete;
+            public Button Reorder, Delete;
+            public Border Row;
         }
 
         readonly Window ownerWindow;
@@ -62,6 +63,7 @@ namespace HexSwap
         readonly Func<Action<Window, PixelRect>> getApplyChildRect;
         readonly DispatcherTimer searchDebounceTimer = new DispatcherTimer();
         readonly DispatcherTimer clearConfirmTimer = new DispatcherTimer();
+        readonly DispatcherTimer dragScrollTimer = new DispatcherTimer();
         readonly Dictionary<int, List<Border>> portraitBorders = new Dictionary<int, List<Border>>();
         readonly Dictionary<int, RowButtons> wishlistRowButtons = new Dictionary<int, RowButtons>();
         readonly Dictionary<int, Button> searchAddButtons = new Dictionary<int, Button>();
@@ -111,6 +113,11 @@ namespace HexSwap
         int[] lastRenderedWishlist;
         bool lastRenderedAuto;
         bool lastRenderedPaused;
+        int dragHeroId, dragStartIndex, dragInsertIndex = -1;
+        Point dragStartPoint, dragPoint;
+        bool dragActive;
+        Border dragCueRow;
+        IInputElement dragCaptureTarget;
 
         Brush BrushOf(string key, Brush fallback)
         {
@@ -517,12 +524,18 @@ namespace HexSwap
             {
                 searchDebounceTimer.Stop();
                 clearConfirmTimer.Stop();
+                dragScrollTimer.Stop();
+                CancelReorder();
             };
+
+            dragScrollTimer.Interval = TimeSpan.FromMilliseconds(60);
+            dragScrollTimer.Tick += delegate { AutoScrollDrag(); };
 
             PreviewKeyDown += delegate(object s, KeyEventArgs e)
             {
                 if (e.Key == Key.Escape)
                 {
+                    if (dragHeroId > 0) { CancelReorder(); e.Handled = true; return; }
                     if (confirmingClear)
                     {
                         ResetClearConfirmation();
@@ -744,19 +757,19 @@ namespace HexSwap
             switch (preferred)
             {
                 case RowFocusKind.Top:
-                    order = new[] { btns.Top, btns.Down, btns.Up, btns.Delete };
+                    order = new[] { btns.Reorder, btns.Delete };
                     break;
                 case RowFocusKind.Up:
-                    order = new[] { btns.Up, btns.Down, btns.Top, btns.Delete };
+                    order = new[] { btns.Reorder, btns.Delete };
                     break;
                 case RowFocusKind.Down:
-                    order = new[] { btns.Down, btns.Up, btns.Top, btns.Delete };
+                    order = new[] { btns.Reorder, btns.Delete };
                     break;
                 case RowFocusKind.Delete:
-                    order = new[] { btns.Delete, btns.Down, btns.Up, btns.Top };
+                    order = new[] { btns.Delete, btns.Reorder };
                     break;
                 default:
-                    order = new[] { btns.Up, btns.Down, btns.Delete, btns.Top };
+                    order = new[] { btns.Reorder, btns.Delete };
                     break;
             }
             for (int i = 0; i < order.Length; i++)
@@ -1090,9 +1103,9 @@ namespace HexSwap
                 row.Children.Add(labelStack);
 
                 var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-                var topBtn = MakeOrderButton("置顶", "置顶" + name, index > 0, delegate { MoveHero(id, 0, RowFocusKind.Top); });
-                var upBtn = MakeOrderButton("上移", "上移" + name, index > 0, delegate { MoveHero(id, index - 1, RowFocusKind.Up); });
-                var downBtn = MakeOrderButton("下移", "下移" + name, index < list.Length - 1, delegate { MoveHero(id, index + 1, RowFocusKind.Down); });
+                var reorderBtn = MakeOrderButton("⋮⋮", "拖动或使用 Ctrl+方向键调整" + name, true, delegate { });
+                reorderBtn.Width = 27;
+                reorderBtn.Cursor = Cursors.SizeAll;
                 var delBtn = new Button
                 {
                     Content = "删除",
@@ -1105,17 +1118,13 @@ namespace HexSwap
                 AutomationProperties.SetName(delBtn, "删除" + name);
                 delBtn.Click += delegate { RemoveHero(id, index); };
 
-                actions.Children.Add(topBtn);
-                actions.Children.Add(upBtn);
-                actions.Children.Add(downBtn);
+                actions.Children.Add(reorderBtn);
                 actions.Children.Add(delBtn);
-
-                wishlistRowButtons[id] = new RowButtons { Top = topBtn, Up = upBtn, Down = downBtn, Delete = delBtn };
 
                 Grid.SetColumn(actions, 3);
                 row.Children.Add(actions);
 
-                WishlistItemsPanel.Children.Add(new Border
+                var rowBorder = new Border
                 {
                     Tag = id,
                     Background = SurfaceBrush,
@@ -1125,8 +1134,125 @@ namespace HexSwap
                     Padding = new Thickness(8, 6, 6, 6),
                     Margin = new Thickness(0, 0, 0, 5),
                     Child = row
-                });
+                };
+                wishlistRowButtons[id] = new RowButtons { Reorder = reorderBtn, Delete = delBtn, Row = rowBorder };
+                reorderBtn.PreviewMouseLeftButtonDown += delegate(object sender, MouseButtonEventArgs e)
+                {
+                    dragHeroId = id; dragStartIndex = index; dragInsertIndex = index;
+                    dragStartPoint = e.GetPosition(WishlistScroll); dragPoint = dragStartPoint;
+                    e.Handled = true;
+                };
+                reorderBtn.PreviewMouseMove += OnReorderMouseMove;
+                reorderBtn.PreviewMouseLeftButtonUp += OnReorderMouseUp;
+                reorderBtn.LostMouseCapture += delegate { if (dragHeroId > 0) CancelReorder(); };
+                rowBorder.PreviewKeyDown += delegate(object sender, KeyEventArgs e)
+                {
+                    if (KeyboardReorder(id, e.Key, Keyboard.Modifiers)) e.Handled = true;
+                };
+                WishlistItemsPanel.Children.Add(rowBorder);
             }
+        }
+
+        internal bool KeyboardReorder(int id, Key key, ModifierKeys modifiers)
+        {
+            if ((modifiers & ModifierKeys.Control) == 0) return false;
+            var list = options.Wishlist ?? new int[0];
+            int index = Array.IndexOf(list, id);
+            if (index < 0) return false;
+            int target = key == Key.Up ? index - 1 : key == Key.Down ? index + 1 : -1;
+            if (key == Key.Home) target = 0;
+            if (key == Key.End) target = list.Length - 1;
+            if (target < 0 || target >= list.Length || target == index) return false;
+            MoveHero(id, target, key == Key.Down || key == Key.End ? RowFocusKind.Down : RowFocusKind.Up);
+            return true;
+        }
+
+        void OnReorderMouseMove(object sender, MouseEventArgs e)
+        {
+            if (dragHeroId <= 0 || e.LeftButton != MouseButtonState.Pressed) return;
+            dragPoint = e.GetPosition(WishlistScroll);
+            if (!dragActive && (Math.Abs(dragPoint.X - dragStartPoint.X) >= SystemParameters.MinimumHorizontalDragDistance ||
+                Math.Abs(dragPoint.Y - dragStartPoint.Y) >= SystemParameters.MinimumVerticalDragDistance))
+            {
+                dragActive = true;
+                dragCaptureTarget = (IInputElement)sender;
+                Mouse.Capture(dragCaptureTarget);
+                dragScrollTimer.Start();
+            }
+            if (dragActive) UpdateDragCue();
+        }
+
+        void OnReorderMouseUp(object sender, MouseButtonEventArgs e)
+        {
+            if (dragHeroId <= 0) return;
+            int id = dragHeroId;
+            int target = dragInsertIndex;
+            int source = dragStartIndex;
+            bool active = dragActive;
+            ClearDragState();
+            if (Mouse.Captured == (IInputElement)sender) Mouse.Capture(null);
+            if (active && target >= 0 && target != source)
+                ReorderDrop(id, target);
+            e.Handled = true;
+        }
+
+        internal bool ReorderDrop(int id, int target)
+        {
+            var list = options.Wishlist ?? new int[0];
+            int source = Array.IndexOf(list, id);
+            if (source < 0 || target < 0 || target >= list.Length || source == target) return false;
+            MoveHero(id, target, RowFocusKind.Up);
+            return true;
+        }
+
+        void UpdateDragCue()
+        {
+            Border next = null;
+            int insertion = 0;
+            foreach (var child in WishlistItemsPanel.Children.OfType<Border>())
+            {
+                if ((int)child.Tag == dragHeroId) continue;
+                Point point = dragPoint;
+                Point origin = child.TranslatePoint(new Point(0, 0), WishlistScroll);
+                double middle = origin.Y + child.ActualHeight / 2;
+                if (point.Y < middle) { next = child; break; }
+                insertion++;
+            }
+            if (next == null) insertion = Math.Max(0, WishlistItemsPanel.Children.Count - 1);
+            if (dragCueRow != next)
+            {
+                if (dragCueRow != null) { dragCueRow.BorderThickness = new Thickness(1); dragCueRow.BorderBrush = DividerBrush; }
+                dragCueRow = next;
+                if (dragCueRow != null) { dragCueRow.BorderBrush = mintBrush; dragCueRow.BorderThickness = new Thickness(1, 3, 1, 1); }
+            }
+            // Convert the insertion position among remaining rows to the original list index.
+            dragInsertIndex = insertion >= dragStartIndex ? Math.Min(insertion, WishlistItemsPanel.Children.Count - 1) : insertion;
+        }
+
+        void AutoScrollDrag()
+        {
+            if (!dragActive) { dragScrollTimer.Stop(); return; }
+            double edge = 28;
+            if (dragPoint.Y < edge) WishlistScroll.ScrollToVerticalOffset(Math.Max(0, WishlistScroll.VerticalOffset - 12));
+            else if (dragPoint.Y > WishlistScroll.ViewportHeight - edge)
+                WishlistScroll.ScrollToVerticalOffset(Math.Min(WishlistScroll.ExtentHeight, WishlistScroll.VerticalOffset + 12));
+            UpdateDragCue();
+        }
+
+        void CancelReorder()
+        {
+            IInputElement capture = dragCaptureTarget;
+            ClearDragState();
+            if (capture != null && Mouse.Captured == capture) Mouse.Capture(null);
+        }
+
+        void ClearDragState()
+        {
+            dragScrollTimer.Stop();
+            if (dragCueRow != null) { dragCueRow.BorderThickness = new Thickness(1); dragCueRow.BorderBrush = DividerBrush; }
+            dragCueRow = null;
+            dragHeroId = 0; dragInsertIndex = -1; dragActive = false;
+            dragCaptureTarget = null;
         }
 
         static Button MakeOrderButton(string text, string automationName, bool enabled, RoutedEventHandler click)

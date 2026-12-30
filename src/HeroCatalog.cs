@@ -6,6 +6,8 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Resources;
+using System.Net;
+using System.Text;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Media.Imaging;
@@ -19,12 +21,28 @@ namespace HexSwap
         public string Title;
     }
 
+    internal sealed class HeroAliasEntry
+    {
+        public int id { get; set; }
+        public string[] terms { get; set; }
+    }
+
     // The client is authoritative. Cached data and bundled resources keep the first
     // render immediate, even if a particular client build lacks the assets API.
     internal sealed class HeroCatalog
     {
+        sealed class TimedWebClient : WebClient
+        {
+            protected override WebRequest GetWebRequest(Uri address)
+            {
+                var request = base.GetWebRequest(address);
+                request.Timeout = 8000;
+                return request;
+            }
+        }
         readonly ResourceManager bundled = new ResourceManager("Heroes", Assembly.GetExecutingAssembly());
         readonly Dictionary<int,HeroInfo> names = new Dictionary<int,HeroInfo>();
+        readonly Dictionary<int,string[]> aliases = new Dictionary<int,string[]>();
         readonly Dictionary<int,BitmapImage> images = new Dictionary<int,BitmapImage>();
         readonly Dictionary<int,DateTime> nextFetch = new Dictionary<int,DateTime>();
         readonly string directory;
@@ -32,6 +50,7 @@ namespace HexSwap
         HeroEntry[] cachedAllHeroes;
         IHeroAssets source;
         DateTime nextSummary;
+        DateTime nextAliasRefresh;
         int generation;
         bool selecting, busy, resyncNeeded;
         int latestCurrent;
@@ -42,6 +61,7 @@ namespace HexSwap
         public HeroCatalog(string directory)
         {
             this.directory = directory;
+            LoadBundledAliases();
             if (directory == null) return;
             try
             {
@@ -50,6 +70,45 @@ namespace HexSwap
                     Merge(new JavaScriptSerializer().Deserialize<HeroInfo[]>(File.ReadAllText(path)));
             }
             catch (Exception) { names.Clear(); }
+            try
+            {
+                string path = Path.Combine(directory,"hero-aliases.json");
+                if (File.Exists(path)) MergeAliases(new JavaScriptSerializer().Deserialize<HeroAliasEntry[]>(File.ReadAllText(path)));
+            }
+            catch (Exception) { /* Keep the embedded snapshot when the cache is unreadable. */ }
+        }
+
+        void LoadBundledAliases()
+        {
+            try
+            {
+                using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("HeroAliases.json"))
+                {
+                    if (stream == null) return;
+                    using (var reader = new StreamReader(stream, System.Text.Encoding.UTF8))
+                        MergeAliases(new JavaScriptSerializer().Deserialize<HeroAliasEntry[]>(reader.ReadToEnd()));
+                }
+            }
+            catch (Exception) { /* Search remains available from the regular champion catalog. */ }
+        }
+
+        bool MergeAliases(HeroAliasEntry[] entries)
+        {
+            if (entries == null) return false;
+            bool changed = false;
+            foreach (var entry in entries)
+            {
+                if (entry == null || entry.id <= 0 || entry.terms == null) continue;
+                var terms = entry.terms.Where(x => !String.IsNullOrWhiteSpace(x) && x.Length <= 80)
+                    .Select(x => x.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).Take(48).ToArray();
+                if (terms.Length == 0) continue;
+                string[] old;
+                if (aliases.TryGetValue(entry.id, out old) && old.SequenceEqual(terms, StringComparer.OrdinalIgnoreCase)) continue;
+                aliases[entry.id] = terms;
+                changed = true;
+            }
+            if (changed) cachedAllHeroes = null;
+            return changed;
         }
 
         public string Name(int id)
@@ -58,7 +117,11 @@ namespace HexSwap
             // In the mainland Chinese locale the actual name is in description.
             if (names.TryGetValue(id,out hero))
                 return String.IsNullOrWhiteSpace(hero.description) ? hero.name : hero.description;
-            return bundled.GetString("n"+id) ?? "#" + id;
+            string value = bundled.GetString("n"+id);
+            if (value != null) return value;
+            string[] terms;
+            if (aliases.TryGetValue(id, out terms) && terms.Length > 0) return terms[0];
+            return "#" + id;
         }
 
         public string Title(int id)
@@ -66,7 +129,11 @@ namespace HexSwap
             HeroInfo hero;
             if (names.TryGetValue(id,out hero))
                 return String.IsNullOrWhiteSpace(hero.description) ? "" : hero.name;
-            return bundled.GetString("t"+id) ?? "";
+            string value = bundled.GetString("t"+id);
+            if (value != null) return value;
+            string[] terms;
+            if (aliases.TryGetValue(id, out terms) && terms.Length > 1) return terms[1];
+            return "";
         }
 
         int[] GetBundledIds()
@@ -100,6 +167,8 @@ namespace HexSwap
             var idSet = new HashSet<int>(GetBundledIds());
             foreach (int id in names.Keys)
                 if (id > 0) idSet.Add(id);
+            foreach (int id in aliases.Keys)
+                if (id > 0) idSet.Add(id);
             cachedAllHeroes = idSet.OrderBy(id => id)
                 .Select(id => new HeroEntry { Id = id, Name = Name(id), Title = Title(id) })
                 .ToArray();
@@ -110,32 +179,49 @@ namespace HexSwap
         {
             var all = AllHeroes();
             if (String.IsNullOrWhiteSpace(query)) return all;
-            string q = query.Trim();
+            string q = Normalize(query);
+            if (q.Length == 0) return all;
             string numQ = q;
-            if (numQ.StartsWith("#", StringComparison.Ordinal))
+            if (numQ.StartsWith("id", StringComparison.Ordinal))
                 numQ = numQ.Substring(1).Trim();
-            else if (numQ.StartsWith("ID", StringComparison.OrdinalIgnoreCase))
-                numQ = numQ.Substring(2).Trim();
+            if (numQ.StartsWith("d", StringComparison.Ordinal)) numQ = numQ.Substring(1);
             var scored = new List<Tuple<int, HeroEntry>>();
             foreach (var hero in all)
             {
                 string idText = hero.Id.ToString(CultureInfo.InvariantCulture);
-                int score = -1;
-                if ((numQ.Length > 0 && String.Equals(idText, numQ, StringComparison.OrdinalIgnoreCase)) ||
-                    String.Equals(hero.Name, q, StringComparison.OrdinalIgnoreCase))
-                    score = 0;
-                else if (hero.Name.StartsWith(q, StringComparison.OrdinalIgnoreCase))
-                    score = 1;
-                else if (hero.Name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
-                    score = 2;
-                else if (!String.IsNullOrEmpty(hero.Title) &&
-                    hero.Title.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
-                    score = 3;
-                else if (numQ.Length > 0 && idText.IndexOf(numQ, StringComparison.OrdinalIgnoreCase) >= 0)
-                    score = 4;
+                int score = (numQ.Length > 0 && idText == numQ) ? 0 : -1;
+                var fields = new List<string> { hero.Name, hero.Title };
+                string[] aliasTerms;
+                if (aliases.TryGetValue(hero.Id, out aliasTerms)) fields.AddRange(aliasTerms);
+                if (score < 0) score = BestFieldScore(fields, q);
                 if (score >= 0) scored.Add(Tuple.Create(score, hero));
             }
             return scored.OrderBy(x => x.Item1).ThenBy(x => x.Item2.Id).Select(x => x.Item2).ToArray();
+        }
+
+        static string Normalize(string value)
+        {
+            if (String.IsNullOrWhiteSpace(value)) return "";
+            string form = value.Trim().Normalize(NormalizationForm.FormKC).ToLowerInvariant();
+            var chars = new System.Text.StringBuilder(form.Length);
+            foreach (char c in form)
+                if (Char.IsLetterOrDigit(c)) chars.Append(c);
+            return chars.ToString();
+        }
+
+        static int BestFieldScore(IEnumerable<string> fields, string query)
+        {
+            int best = -1;
+            foreach (string field in fields)
+            {
+                string normalized = Normalize(field);
+                if (normalized.Length == 0) continue;
+                int score = String.Equals(normalized, query, StringComparison.Ordinal) ? 1 :
+                    normalized.StartsWith(query, StringComparison.Ordinal) ? 2 :
+                    normalized.IndexOf(query, StringComparison.Ordinal) >= 0 ? 3 : -1;
+                if (score >= 0 && (best < 0 || score < best)) best = score;
+            }
+            return best;
         }
 
         bool Merge(HeroInfo[] entries)
@@ -244,6 +330,54 @@ namespace HexSwap
             catch (Exception) { /* Keep the previous catalog and retry later. */ }
         }
 
+        async Task RefreshAliases(int token)
+        {
+            try
+            {
+                var entries = await Task.Run(() =>
+                {
+                    using (var web = new TimedWebClient())
+                    {
+                        web.Encoding = System.Text.Encoding.UTF8;
+                        web.Headers[HttpRequestHeader.UserAgent] = "HexSwap/1.10.1";
+                        byte[] payload = web.DownloadData("https://game.gtimg.cn/images/lol/act/img/js/heroList/hero_list.js");
+                        if (payload == null || payload.Length == 0 || payload.Length > 2097152) return null;
+                        string json = System.Text.Encoding.UTF8.GetString(payload);
+                        var raw = new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(json);
+                        object rows;
+                        if (raw == null || !raw.TryGetValue("hero", out rows)) return null;
+                        var list = rows as object[];
+                        if (list == null || list.Length == 0 || list.Length > 500) return null;
+                        var result = new List<HeroAliasEntry>();
+                        foreach (var row in list)
+                        {
+                            var item = row as Dictionary<string,object>;
+                            if (item == null) continue;
+                            int id;
+                            object idValue;
+                            if (!item.TryGetValue("heroId", out idValue) || !Int32.TryParse(Convert.ToString(idValue, CultureInfo.InvariantCulture), out id) || id <= 0) continue;
+                            var terms = new List<string>();
+                            foreach (string key in new[] { "name", "title", "alias", "keywords" })
+                            {
+                                object value;
+                                if (!item.TryGetValue(key, out value) || value == null) continue;
+                                terms.AddRange(Convert.ToString(value, CultureInfo.InvariantCulture).Split(new[] { ',', '，', ';', '；', ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries));
+                            }
+                            result.Add(new HeroAliasEntry { id = id, terms = terms.ToArray() });
+                        }
+                        return result.Count > 0 ? result.ToArray() : null;
+                    }
+                });
+                if (token != generation || entries == null) return;
+                nextAliasRefresh = DateTime.UtcNow.AddDays(1);
+                if (!MergeAliases(entries)) return;
+                Updated(0);
+                var snapshot = aliases.Select(x => new HeroAliasEntry { id = x.Key, terms = x.Value }).ToArray();
+                await Task.Run(() => Save("hero-aliases.json", System.Text.Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(snapshot))));
+            }
+            catch (Exception) { nextAliasRefresh = DateTime.UtcNow.AddHours(1); /* Keep the embedded or cached snapshot. */ }
+        }
+
         async Task RefreshIcon(IHeroAssets assets, int id, int token)
         {
             try
@@ -299,6 +433,11 @@ namespace HexSwap
                     {
                         nextSummary = DateTime.UtcNow.AddSeconds(30);
                         summary = RefreshNames(assets, token);
+                    }
+                    if (DateTime.UtcNow >= nextAliasRefresh)
+                    {
+                        nextAliasRefresh = DateTime.UtcNow.AddMinutes(1);
+                        Task aliasRefresh = RefreshAliases(token);
                     }
                     if (selecting)
                     {

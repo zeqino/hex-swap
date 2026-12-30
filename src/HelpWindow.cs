@@ -111,7 +111,7 @@ namespace HexSwap
             VersionBadge = new TextBlock
             {
                 Name = "HelpVersion",
-                Text = String.IsNullOrWhiteSpace(versionTag) ? "v1.10.0" : versionTag,
+                Text = String.IsNullOrWhiteSpace(versionTag) ? "v1.10.1" : versionTag,
                 FontFamily = MonoFont,
                 FontSize = 11,
                 Foreground = dim,
