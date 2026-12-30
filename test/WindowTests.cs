@@ -143,33 +143,43 @@ class WindowTests
 
     static void TestDelayInputSanitization(App app)
     {
+        bool wasOpen = app.IsDelayPopoverOpen;
+        app.SetDelayPopoverOpen(true);
         var box = (TextBox)app.window.FindName("DelayMin");
         string before = box.Text;
-        var fullWidth = new TextCompositionEventArgs(Keyboard.PrimaryDevice,
-            new TextComposition(InputManager.Current, box, "１２３"))
-            { RoutedEvent = UIElement.PreviewTextInputEvent };
-        box.RaiseEvent(fullWidth);
-        Check(fullWidth.Handled);
+        try
+        {
+            var fullWidth = new TextCompositionEventArgs(Keyboard.PrimaryDevice,
+                new TextComposition(InputManager.Current, box, "１２３"))
+                { RoutedEvent = UIElement.PreviewTextInputEvent };
+            box.RaiseEvent(fullWidth);
+            Check(fullWidth.Handled);
 
-        var ascii = new TextCompositionEventArgs(Keyboard.PrimaryDevice,
-            new TextComposition(InputManager.Current, box, "250"))
-            { RoutedEvent = UIElement.PreviewTextInputEvent };
-        box.RaiseEvent(ascii);
-        Check(!ascii.Handled);
+            var ascii = new TextCompositionEventArgs(Keyboard.PrimaryDevice,
+                new TextComposition(InputManager.Current, box, "250"))
+                { RoutedEvent = UIElement.PreviewTextInputEvent };
+            box.RaiseEvent(ascii);
+            Check(!ascii.Handled);
 
-        // Pasting whitespace-padded ASCII digits normalizes cleanly; full-width digits are rejected
-        box.Text = "";
-        box.SelectAll();
-        var pasteOk = new DataObjectPastingEventArgs(new DataObject(DataFormats.UnicodeText, "  345  "), false, DataFormats.UnicodeText);
-        box.RaiseEvent(pasteOk);
-        Check(box.Text == "345");
+            // Pasting whitespace-padded ASCII digits normalizes cleanly; full-width digits are rejected
+            box.Text = "";
+            box.SelectAll();
+            var pasteOk = new DataObjectPastingEventArgs(new DataObject(DataFormats.UnicodeText, "  345  "), false, DataFormats.UnicodeText);
+            box.RaiseEvent(pasteOk);
+            Check(box.Text == "345");
 
-        var pasteFullWidth = new DataObjectPastingEventArgs(new DataObject(DataFormats.UnicodeText, "１２３"), false, DataFormats.UnicodeText);
-        box.RaiseEvent(pasteFullWidth);
-        Check(box.Text == "345");
+            var pasteFullWidth = new DataObjectPastingEventArgs(new DataObject(DataFormats.UnicodeText, "１２３"), false, DataFormats.UnicodeText);
+            box.RaiseEvent(pasteFullWidth);
+            Check(box.Text == "345");
 
-        box.Text = before;
-        Console.WriteLine("PASS delay input enforces ASCII digits and trims pasted values");
+            box.Text = before;
+            Console.WriteLine("PASS delay input enforces ASCII digits and trims pasted values");
+        }
+        finally
+        {
+            box.Text = before;
+            if (!wasOpen) app.SetDelayPopoverOpen(false, false);
+        }
     }
 
     static void Capture(Window w, string name, int scale=1)
@@ -212,6 +222,40 @@ class WindowTests
             throw new Exception(string.Format(
                 "Control clipped outside window [{0}]: ({1:0.#},{2:0.#})-({3:0.#},{4:0.#}) in {5:0.#}x{6:0.#}",
                 label, topLeft.X, topLeft.Y, bottomRight.X, bottomRight.Y, window.ActualWidth, window.ActualHeight));
+        }
+    }
+    static void VerifyDelayPopoverBounds(Window w, string modeLabel)
+    {
+        var popover = (Border)w.FindName("DelayPopover");
+        var toggle = (CheckBox)w.FindName("DelaySwap");
+        var range = (StackPanel)w.FindName("DelayRange");
+        var minBox = (TextBox)w.FindName("DelayMin");
+        var maxBox = (TextBox)w.FindName("DelayMax");
+        var p0 = (Button)w.FindName("DelayPreset0");
+        var pFast = (Button)w.FindName("DelayPresetFast");
+        var pDef = (Button)w.FindName("DelayPresetDefault");
+        var hint = (TextBlock)w.FindName("DelayPopoverHint");
+
+        CheckInsideWindow(w, popover, modeLabel + ":DelayPopover");
+        CheckInsideWindow(w, toggle, modeLabel + ":DelaySwap");
+        CheckInsideWindow(w, range, modeLabel + ":DelayRange");
+        CheckInsideWindow(w, minBox, modeLabel + ":DelayMin");
+        CheckInsideWindow(w, maxBox, modeLabel + ":DelayMax");
+        CheckInsideWindow(w, p0, modeLabel + ":DelayPreset0");
+        CheckInsideWindow(w, pFast, modeLabel + ":DelayPresetFast");
+        CheckInsideWindow(w, pDef, modeLabel + ":DelayPresetDefault");
+        CheckInsideWindow(w, hint, modeLabel + ":DelayPopoverHint");
+
+        Check(p0.ActualHeight >= 24 && pFast.ActualHeight >= 24 && pDef.ActualHeight >= 24);
+        CheckHit(w, toggle);
+        CheckHit(w, p0);
+        CheckHit(w, pFast);
+        CheckHit(w, pDef);
+        if (toggle.IsChecked == true)
+        {
+            Check(minBox.ActualHeight == 24 && maxBox.ActualHeight == 24);
+            CheckHit(w, minBox);
+            CheckHit(w, maxBox);
         }
     }
     static void VerifyMoreMenuBounds(Window w, string modeLabel)
@@ -272,11 +316,17 @@ class WindowTests
         UpdateBench(app,888,222,99,157,22,64,51,202,412,55);
         app.FitWorkArea(new Size(390,378));
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        var delayBtn = (Button)w.FindName("DelayBtn");
+        var wishBtn = (Button)w.FindName("WishlistBtn");
         var input=(TextBox)w.FindName("DelayMax");
-        Check(w.ActualWidth==390 && w.ActualHeight==378 && input.ActualHeight==24);
+        Check(w.ActualWidth==390 && w.ActualHeight==378 && delayBtn.ActualHeight>=24);
         Check(((FrameworkElement)w.Content).LayoutTransform.Value.IsIdentity);
-        CheckHit(w,input);
-        CheckHit(w,(Button)w.FindName("WishlistBtn"));
+        CheckInsideWindow(w, delayBtn, "compact-390x378:DelayBtn");
+        CheckHit(w, delayBtn);
+        CheckHit(w, wishBtn);
+        var wishRight = wishBtn.TranslatePoint(new Point(wishBtn.ActualWidth, 0), w).X;
+        var delayLeft = delayBtn.TranslatePoint(new Point(0, 0), w).X;
+        Check(wishRight + 8 <= delayLeft);
         CheckHit(w,(Button)w.FindName("MoreBtn"));
         var autoStatus = (Button)w.FindName("AutoStatusBtn");
         if (autoStatus.Visibility == Visibility.Visible)
@@ -284,6 +334,12 @@ class WindowTests
             Check(autoStatus.ActualHeight >= 24);
             CheckHit(w, autoStatus);
         }
+        app.SetDelayPopoverOpen(true);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        VerifyDelayPopoverBounds(w, "compact-390x378");
+        Check(input.ActualHeight == 24);
+        app.SetDelayPopoverOpen(false);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         app.SetMoreMenuOpen(true);
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         VerifyMoreMenuBounds(w, "compact-390x378");
@@ -302,17 +358,23 @@ class WindowTests
         app.FitWorkArea(new Size(350,396));
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         Check(w.ActualWidth<=350 && w.ActualHeight<=396);
-        CheckHit(w,input);
+        CheckHit(w, delayBtn);
         Capture(w,"narrow");
         app.FitWorkArea(new Size(1024,768));
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         Check(w.ActualWidth==466 && w.ActualHeight==528 && scroll.ScrollableHeight==0);
+        app.SetDelayPopoverOpen(true);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        VerifyDelayPopoverBounds(w, "regular-466x528");
+        Check(scroll.ScrollableHeight == 0);
+        app.SetDelayPopoverOpen(false);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         app.SetMoreMenuOpen(true);
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         VerifyMoreMenuBounds(w, "regular-466x528");
         app.SetMoreMenuOpen(false);
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-        Console.WriteLine("PASS compact mode keeps full-size inputs, unclipped settings popover and both bench rows accessible");
+        Console.WriteLine("PASS compact mode keeps full-size delay capsule/popover, unclipped settings popover and both bench rows accessible");
     }
 
     static async Task TestSwapWait(App app, UniformGrid grid, long sent)
@@ -1624,6 +1686,11 @@ class WindowTests
         Check(AutomationProperties.GetLiveSetting((TextBlock)w.FindName("Tip")) == AutomationLiveSetting.Polite);
         Check(AutomationProperties.GetLiveSetting((TextBlock)w.FindName("Connection")) == AutomationLiveSetting.Polite);
         Check(moreBtn.FocusVisualStyle == null && ((CheckBox)w.FindName("AutoAccept")).FocusVisualStyle == null);
+        Check(((Button)w.FindName("DelayBtn")).FocusVisualStyle == null &&
+            ((Button)w.FindName("DelayPreset0")).FocusVisualStyle == null &&
+            ((Button)w.FindName("DelayPresetFast")).FocusVisualStyle == null &&
+            ((Button)w.FindName("DelayPresetDefault")).FocusVisualStyle == null &&
+            ((CheckBox)w.FindName("DelaySwap")).FocusVisualStyle == null);
 
         // P0-2: Error log uses Danger brush rather than Gold
         app.engine.Log("测试错误语义色", true);
@@ -1638,7 +1705,7 @@ class WindowTests
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         var help = app.HelpPanel;
         Check(help != null && help.IsVisible && !app.IsMoreMenuOpen && help.Background == field &&
-            help.VersionBadge.Text == "v1.9.1" && help.BodyScroll != null);
+            help.VersionBadge.Text == "v1.9.2" && help.BodyScroll != null);
 
         // v1.8.2: HelpWindow also stays inside regular (466x528) and compact (390x378) owner heights
         var origMonitors = app.GetMonitors;
@@ -1714,10 +1781,11 @@ class WindowTests
         // 1. All main window buttons & switches
         string[] mainControls =
         {
-            "CreateLobby", "Launch", "WishlistBtn", "MoreBtn", "Pin", "Minimize", "Exit",
+            "CreateLobby", "Launch", "WishlistBtn", "DelayBtn", "MoreBtn", "Pin", "Minimize", "Exit",
             "AutoStatusBtn", "CancelReturn", "ResumeWishlist",
             "UpdateBadgeBtn", "UpdateNowBtn", "UpdateNotesBtn", "IgnoreUpdateBtn", "CancelUpdateBtn", "CloseUpdateBtn",
             "CheckUpdateBtn", "Help",
+            "DelayPreset0", "DelayPresetFast", "DelayPresetDefault",
             "DelaySwap", "AutoAccept", "AutoReturn", "AutoExit", "CheckUpdates"
         };
         foreach (string name in mainControls)
@@ -1727,8 +1795,16 @@ class WindowTests
         Check(((TextBlock)w.FindName("Current")).Cursor != Cursors.Hand);
         Check(((TextBlock)w.FindName("Phase")).Cursor != Cursors.Hand);
         Check(((TextBlock)w.FindName("Tip")).Cursor != Cursors.Hand);
-        Check(((TextBox)w.FindName("DelayMin")).Cursor != Cursors.Hand);
-        Check(((TextBox)w.FindName("DelayMax")).Cursor != Cursors.Hand);
+        var delayMinBox = (TextBox)w.FindName("DelayMin");
+        var delayMaxBox = (TextBox)w.FindName("DelayMax");
+        Check(delayMinBox.Cursor != Cursors.Hand && delayMaxBox.Cursor != Cursors.Hand);
+        bool origMinEnabled = delayMinBox.IsEnabled;
+        try
+        {
+            delayMinBox.IsEnabled = false;
+            Check(delayMinBox.Cursor == Cursors.Arrow);
+        }
+        finally { delayMinBox.IsEnabled = origMinEnabled; }
 
         // 3. Bench hero buttons: enabled -> Hand, disabled (throttled/pending) -> Arrow
         demo.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = Flow.MayhemQueue } } };
@@ -2074,9 +2150,13 @@ class WindowTests
             var exitBtn = (Button)w.FindName("Exit");
             var createBtn = (Button)w.FindName("CreateLobby");
             var wishBtn = (Button)w.FindName("WishlistBtn");
+            var delayBtn = (Button)w.FindName("DelayBtn");
             var autoStatusBtn = (Button)w.FindName("AutoStatusBtn");
             var delaySwap = (CheckBox)w.FindName("DelaySwap");
             var delayMin = (TextBox)w.FindName("DelayMin");
+            var delayPreset0 = (Button)w.FindName("DelayPreset0");
+            var delayPresetFast = (Button)w.FindName("DelayPresetFast");
+            var delayPresetDefault = (Button)w.FindName("DelayPresetDefault");
             var benchGrid = (UniformGrid)w.FindName("Bench");
 
             // 2. Title bar icon button geometry (regular 466x528 & compact 390x378)
@@ -2135,12 +2215,32 @@ class WindowTests
             Check(!FocusCue.GetShowFocusVisual(createBtn));
             Check(TemplateBorder(createBtn, "Focus").BorderBrush != mint);
 
+            RaiseMouseDown(delayBtn);
+            delayBtn.Focus();
+            Keyboard.Focus(delayBtn);
+            w.UpdateLayout();
+            Check(!FocusCue.GetShowFocusVisual(delayBtn));
+            Check(TemplateBorder(delayBtn, "B").BorderBrush != mint);
+
+            // Open DelayPopoverLayer to test DelaySwap, presets & DelayMin focus-visible rules
+            app.SetDelayPopoverOpen(true);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             RaiseMouseDown(delaySwap);
             delaySwap.Focus();
             Keyboard.Focus(delaySwap);
             w.UpdateLayout();
             Check(!FocusCue.GetShowFocusVisual(delaySwap));
             Check(TemplateBorder(delaySwap, "Focus").BorderBrush != mint);
+
+            foreach (Button preset in new[] { delayPreset0, delayPresetFast, delayPresetDefault })
+            {
+                RaiseMouseDown(preset);
+                preset.Focus();
+                Keyboard.Focus(preset);
+                w.UpdateLayout();
+                Check(!FocusCue.GetShowFocusVisual(preset));
+                Check(TemplateBorder(preset, "B").BorderBrush != mint);
+            }
 
             // Pure modifier keys must not turn ShowFocusVisual on
             RaiseKeyDown(w, Key.LeftShift);
@@ -2169,14 +2269,22 @@ class WindowTests
                 if (ctrl.IsKeyboardFocused)
                     Check(TemplateBorder(ctrl, part).BorderBrush == mint);
             };
+            checkKeyboardFocusVisible(delaySwap, "Focus");
+            checkKeyboardFocusVisible(delayPreset0, "B");
+            checkKeyboardFocusVisible(delayPresetFast, "B");
+            checkKeyboardFocusVisible(delayPresetDefault, "B");
+            app.SetDelayPopoverOpen(false);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            RaiseKeyDown(w, Key.Tab);
+
             checkKeyboardFocusVisible(minBtn, "B");
             checkKeyboardFocusVisible(pinBtn, "B");
             checkKeyboardFocusVisible(moreBtn, "B");
             checkKeyboardFocusVisible(exitBtn, "B");
             checkKeyboardFocusVisible(wishBtn, "B");
+            checkKeyboardFocusVisible(delayBtn, "B");
             checkKeyboardFocusVisible(autoStatusBtn, "B");
             checkKeyboardFocusVisible(createBtn, "Focus");
-            checkKeyboardFocusVisible(delaySwap, "Focus");
 
             // Check LogText & bench hero button under keyboard focus
             var logs = (StackPanel)w.FindName("Logs");
@@ -2331,6 +2439,194 @@ class WindowTests
         }
     }
 
+    static async Task TestDelayCapsuleAndPopover(App app, Preview demo)
+    {
+        var w = app.window;
+        var engine = app.engine;
+        var delayBtn = (Button)w.FindName("DelayBtn");
+        var delayBtnText = (TextBlock)w.FindName("DelayBtnText");
+        var delayBtnDot = (System.Windows.Shapes.Ellipse)w.FindName("DelayBtnDot");
+        var delayBackdrop = (Border)w.FindName("DelayBackdrop");
+        var delaySwap = (CheckBox)w.FindName("DelaySwap");
+        var delayRange = (StackPanel)w.FindName("DelayRange");
+        var delayMin = (TextBox)w.FindName("DelayMin");
+        var delayMax = (TextBox)w.FindName("DelayMax");
+        var p0 = (Button)w.FindName("DelayPreset0");
+        var pFast = (Button)w.FindName("DelayPresetFast");
+        var pDef = (Button)w.FindName("DelayPresetDefault");
+        var benchScroll = (ScrollViewer)w.FindName("BenchScroll");
+        var mint = (Brush)w.Resources["Mint"];
+        var dim = (Brush)w.Resources["Dim"];
+        var ink = (Brush)w.Resources["Ink"];
+        var tempSettings = Path.Combine(Path.GetFullPath("output"), "delay-popover-" + Guid.NewGuid().ToString("N") + ".json");
+        var origSettings = app.SettingsFile;
+        app.SettingsFile = tempSettings;
+
+        try
+        {
+            // Ensure full 10-hero ChampSelect bench in regular 466x528
+            demo.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = Flow.MayhemQueue } } };
+            demo.Heroes = new[] { 103, 81, 222, 99, 157, 22, 64, 51, 202, 412, 55 };
+            engine.Error = 0;
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow, Flow = demo.Session });
+            await engine.Poll();
+            app.FitWorkArea(new Size(1024, 768));
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            // Reset to default 120-200 enabled via preset button
+            ((IInvokeProvider)new ButtonAutomationPeer(delayBtn)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.IsDelayPopoverOpen);
+            ((IInvokeProvider)new ButtonAutomationPeer(pDef)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            // 1. Capsule text & states: range (120–200ms), single (150ms), off (即时换人)
+            Check(delayBtnText.Text == "延迟 120–200ms" && delayBtnDot.Fill == mint &&
+                AutomationProperties.GetName(delayBtn).Contains("延迟 120–200ms") &&
+                delayBtn.ToolTip.ToString().Contains("延迟换人") &&
+                pDef.Foreground == mint && pFast.Foreground == ink && p0.Foreground == ink);
+
+            // Regular 466x528 bounds & zero bench scroll while open
+            VerifyDelayPopoverBounds(w, "delay-regular-466x528");
+            Check(benchScroll.ScrollableHeight == 0);
+
+            // Compact 390x378 bounds while open -> zero clipping
+            app.FitWorkArea(new Size(390, 378));
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            VerifyDelayPopoverBounds(w, "delay-compact-390x378");
+            app.FitWorkArea(new Size(1024, 768));
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            // 2. Presets: 20–60, 0ms, 120–200 -> persistence & active highlight
+            ((IInvokeProvider)new ButtonAutomationPeer(pFast)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var savedFast = Options.Read(tempSettings);
+            Check(app.options.DelaySwap && app.options.DelayMinMs == 20 && app.options.DelayMaxMs == 60 &&
+                savedFast.DelaySwap && savedFast.DelayMinMs == 20 && savedFast.DelayMaxMs == 60 &&
+                delayMin.Text == "20" && delayMax.Text == "60" &&
+                delayBtnText.Text == "延迟 20–60ms" &&
+                pFast.Foreground == mint && pDef.Foreground == ink && p0.Foreground == ink);
+
+            ((IInvokeProvider)new ButtonAutomationPeer(p0)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var savedOff = Options.Read(tempSettings);
+            Check(!app.options.DelaySwap && !savedOff.DelaySwap &&
+                delaySwap.IsChecked == false && !delayRange.IsEnabled &&
+                delayBtnText.Text == "即时换人" && delayBtnDot.Fill != mint &&
+                AutomationProperties.GetName(delayBtn).Contains("即时换人") &&
+                delayBtn.ToolTip.ToString().Contains("即时换人") &&
+                p0.Foreground == mint && pFast.Foreground == ink && pDef.Foreground == ink);
+
+            // Clicking 120–200 from OFF re-enables delay, enables inputs, persists
+            ((IInvokeProvider)new ButtonAutomationPeer(pDef)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var savedDef = Options.Read(tempSettings);
+            Check(app.options.DelaySwap && app.options.DelayMinMs == 120 && app.options.DelayMaxMs == 200 &&
+                savedDef.DelaySwap && savedDef.DelayMinMs == 120 && savedDef.DelayMaxMs == 200 &&
+                delaySwap.IsChecked == true && delayRange.IsEnabled &&
+                delayBtnText.Text == "延迟 120–200ms" &&
+                pDef.Foreground == mint && p0.Foreground == ink);
+
+            // Single-value delay (150ms) displays "延迟 150ms" and unhighlights all 3 presets
+            delayMin.Text = "150";
+            delayMax.Text = "150";
+            MoveFocus(delayMax, delaySwap);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(delayBtnText.Text == "延迟 150ms" && delayBtnDot.Fill == mint &&
+                p0.Foreground == ink && pFast.Foreground == ink && pDef.Foreground == ink);
+
+            // 3. Closing via backdrop commits valid uncommitted edits first
+            delayMin.Text = "80";
+            delayMax.Text = "140";
+            delayBackdrop.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left)
+                { RoutedEvent = UIElement.MouseLeftButtonDownEvent });
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var savedBackdrop = Options.Read(tempSettings);
+            Check(!app.IsDelayPopoverOpen && delayBtnText.Text == "延迟 80–140ms" &&
+                savedBackdrop.DelayMinMs == 80 && savedBackdrop.DelayMaxMs == 140 &&
+                delayBtn.Foreground == ink);
+
+            // 4. Re-clicking DelayBtn opens and closes popover
+            ((IInvokeProvider)new ButtonAutomationPeer(delayBtn)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.IsDelayPopoverOpen && delayBtn.Foreground == mint);
+            ((IInvokeProvider)new ButtonAutomationPeer(delayBtn)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(!app.IsDelayPopoverOpen);
+
+            // 5. Esc handling: dirty input reverts on first Esc, second Esc closes; clean Esc closes immediately
+            ((IInvokeProvider)new ButtonAutomationPeer(delayBtn)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            delayMin.Focus();
+            Keyboard.Focus(delayMin);
+            delayMin.Text = "999";
+            if (delayMin.IsKeyboardFocused)
+            {
+                RaiseKeyDown(w, Key.Escape);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Check(app.IsDelayPopoverOpen && delayMin.Text == "80" && app.options.DelayMinMs == 80);
+            }
+            RaiseKeyDown(w, Key.Escape);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(!app.IsDelayPopoverOpen);
+
+            // 6. Mutual exclusion with MoreMenuLayer, WishlistWindow, and HelpWindow
+            app.SetDelayPopoverOpen(true);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.IsDelayPopoverOpen && !app.IsMoreMenuOpen);
+
+            app.SetMoreMenuOpen(true);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.IsMoreMenuOpen && !app.IsDelayPopoverOpen);
+
+            app.SetDelayPopoverOpen(true);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.IsDelayPopoverOpen && !app.IsMoreMenuOpen);
+
+            var wish = app.OpenWishlistWindow();
+            try
+            {
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Check(!app.IsDelayPopoverOpen && wish.IsVisible);
+            }
+            finally { wish.Close(); }
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            app.SetDelayPopoverOpen(true);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var help = app.OpenHelpWindow();
+            try
+            {
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Check(!app.IsDelayPopoverOpen && help.IsVisible);
+            }
+            finally { help.Close(); }
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            // Collapsed OFF capsule uses Dim foreground
+            app.SetDelayPopoverOpen(true);
+            ((IInvokeProvider)new ButtonAutomationPeer(p0)).Invoke();
+            app.SetDelayPopoverOpen(false);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(!app.IsDelayPopoverOpen && delayBtnText.Text == "即时换人" && delayBtn.Foreground == dim);
+
+            // Restore default 120–200 enabled
+            app.SetDelayPopoverOpen(true);
+            ((IInvokeProvider)new ButtonAutomationPeer(pDef)).Invoke();
+            app.SetDelayPopoverOpen(false);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            Console.WriteLine("PASS delay capsule & mini popover: 3 states, 3 presets + persistence, backdrop/re-click/Esc close, mutual exclusion & bounds in 466x528 / 390x378");
+        }
+        finally
+        {
+            app.SetDelayPopoverOpen(false, false);
+            app.SetMoreMenuOpen(false);
+            app.SettingsFile = origSettings;
+            if (File.Exists(tempSettings)) File.Delete(tempSettings);
+        }
+    }
+
     [STAThread]
     static int Main()
     {
@@ -2387,26 +2683,33 @@ class WindowTests
                 Check(grid.Children[1].IsEnabled);
                 Capture(w,"swapped");
 
+                var delayBtn=(Button)w.FindName("DelayBtn");
+                var delayBtnText=(TextBlock)w.FindName("DelayBtnText");
                 var delayBox=(CheckBox)w.FindName("DelaySwap");
                 var delayRange=(StackPanel)w.FindName("DelayRange");
                 var delayMin=(TextBox)w.FindName("DelayMin");
                 var delayMax=(TextBox)w.FindName("DelayMax");
+                Check(delayBtn!=null && delayBtn.ActualHeight>=24 && delayBtnText.Text=="延迟 120–200ms");
+                CheckHit(w, delayBtn);
+                CheckInsideWindow(w, delayBtn, "regular-466x528:DelayBtn");
                 Check(delayBox!=null && delayBox.IsChecked==true);
-                CheckHit(w, delayBox);
                 Check(delayRange!=null && delayRange.IsEnabled && delayMin.Text=="120" && delayMax.Text=="200");
                 Check(tip.Text.Contains("已就绪立即换") && tip.Text.Contains("+120~200ms"));
-                // Layout check: window size preserved and DelayRange fits inside window bounds without clipping
-                w.UpdateLayout();
-                var rangePos = delayRange.TranslatePoint(new Point(0,0), w);
-                Check((int)w.ActualWidth==466 && (int)w.ActualHeight==528 &&
-                    rangePos.X > 0 && rangePos.X + delayRange.ActualWidth <= w.ActualWidth - 10);
+                // Open mini delay popover and verify it fits inside window bounds without clipping
+                ((IInvokeProvider)new ButtonAutomationPeer(delayBtn)).Invoke();
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Check(app.IsDelayPopoverOpen);
+                VerifyDelayPopoverBounds(w, "main-regular-466x528");
+                Check((int)w.ActualWidth==466 && (int)w.ActualHeight==528);
 
-                // Disabling DelaySwap disables DelayRange inputs
+                // Disabling DelaySwap disables DelayRange inputs and updates capsule to 即时换人
                 ((IToggleProvider)new CheckBoxAutomationPeer(delayBox)).Toggle();
                 Check(delayBox.IsChecked==false && !delayRange.IsEnabled && !delayMin.IsEnabled && !delayMax.IsEnabled &&
-                    tip.Text.Contains("立即模式"));
+                    delayBtnText.Text=="即时换人" && tip.Text.Contains("立即模式"));
                 ((IToggleProvider)new CheckBoxAutomationPeer(delayBox)).Toggle();
-                Check(delayBox.IsChecked==true && delayRange.IsEnabled && tip.Text.Contains("点击预约"));
+                Check(delayBox.IsChecked==true && delayRange.IsEnabled && delayBtnText.Text=="延迟 120–200ms" && tip.Text.Contains("点击预约"));
+                app.SetDelayPopoverOpen(false);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
 
                 // Editing DelayMin/DelayMax normalizes, updates Tip, and persists to settings.json
                 var tempSettings=Path.Combine(Path.GetFullPath("output"),"settings-"+Guid.NewGuid().ToString("N")+".json");
@@ -2461,26 +2764,31 @@ class WindowTests
                     Check(!app.IsMoreMenuOpen);
                     Console.WriteLine("PASS settings popover automation toggles, 4-state status echo, click-to-open & persistence");
 
+                    app.SetDelayPopoverOpen(true);
+                    await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                     delayMin.Text="350";
                     MoveFocus(delayMin,delayMax);
                     Check(delayMin.Text=="350" && delayMax.Text=="200");
                     delayMax.Text="500";
                     MoveFocus(delayMax,delayBox);
-                    Check(Options.Read(tempSettings).DelayMinMs==350 && Options.Read(tempSettings).DelayMaxMs==500);
+                    Check(Options.Read(tempSettings).DelayMinMs==350 && Options.Read(tempSettings).DelayMaxMs==500 &&
+                        delayBtnText.Text=="延迟 350–500ms");
                     Capture(w,"range-saved");
                     Console.WriteLine("PASS editing minimum then maximum saves 350-500 together");
                     delayMax.Text="150";
                     MoveFocus(delayMax,delayBox);
                     Check(delayMin.Text=="150" && delayMax.Text=="350" &&
                         app.options.DelayMinMs==150 && app.options.DelayMaxMs==350 &&
-                        tip.Text.Contains("+150~350ms"));
+                        delayBtnText.Text=="延迟 150–350ms" && tip.Text.Contains("+150~350ms"));
                     var persisted=Options.Read(tempSettings);
                     Check(persisted.DelayMinMs==150 && persisted.DelayMaxMs==350);
 
                     delayMin.Text="180";
                     delayMax.Text="180";
                     MoveFocus(delayMax,delayBox);
-                    Check(tip.Text.Contains("+180ms") && Options.Read(tempSettings).DelayMinMs==180);
+                    Check(delayBtnText.Text=="延迟 180ms" && tip.Text.Contains("+180ms") && Options.Read(tempSettings).DelayMinMs==180);
+                    app.SetDelayPopoverOpen(false);
+                    await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 }
                 finally
                 {
@@ -2576,6 +2884,7 @@ class WindowTests
                 await TestPollingFallbackIndicator(app);
                 await TestUpdaterUiAndFlows(app);
                 await TestHelpWindowAndA11y(app);
+                await TestDelayCapsuleAndPopover(app, demo);
                 await TestCursorConsistency(app, demo);
                 await TestAutoExitUiAndFlows();
                 await TestFocusVisibleAndTitleBar();

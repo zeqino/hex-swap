@@ -2,7 +2,7 @@
 
 国服《英雄联盟》大乱斗选人工具。在可置顶的小窗里查看候补英雄，冷却中可以预约，就绪后点击即可换人。支持海克斯大乱斗和普通大乱斗。
 
-**[下载最新版 HexSwap.exe](https://github.com/zeqino/hex-swap/releases/latest/download/HexSwap.exe)** · [v1.9.1 更新说明](https://github.com/zeqino/hex-swap/releases/tag/v1.9.1) · [SHA-256 校验文件](https://github.com/zeqino/hex-swap/releases/latest/download/SHA256SUMS.txt)
+**[下载最新版 HexSwap.exe](https://github.com/zeqino/hex-swap/releases/latest/download/HexSwap.exe)** · [v1.9.2 更新说明](https://github.com/zeqino/hex-swap/releases/tag/v1.9.2) · [SHA-256 校验文件](https://github.com/zeqino/hex-swap/releases/latest/download/SHA256SUMS.txt)
 
 Windows 免安装，下载后直接双击运行（默认自动请求管理员权限，在系统 UAC 弹窗点击「是」即可直接连接国服 WeGame/英雄联盟客户端，无需每次手动右键「以管理员身份运行」；支持多屏高分屏 `PerMonitorV2` 自适应）。若系统提示缺少 .NET Framework 4.8，可[下载微软运行时](https://dotnet.microsoft.com/zh-cn/download/dotnet-framework/net48)。
 
@@ -55,9 +55,11 @@ Windows 免安装，下载后直接双击运行（默认自动请求管理员权
 
 ## 预约和换人
 
-默认开启「延迟换人」。我方 5 人选好后，敌方可能还在选人。**首批候补英雄在客户端确认初选结束后，统一开始 3 秒冷却。** 之后队友换下的英雄从上架时单独计时。头像右下角显示剩余冷却秒数，**已预约英雄以薄荷绿 2px 边框、左下角「已预约」标识与薄荷绿名称标出**（与心愿单金色 `#1/#2` 顺位角标清晰区分）。
+默认开启「延迟换人」，候补席标题栏右侧以一枚轻量延迟胶囊展示当前状态（如 `延迟 120–200ms`、单值 `延迟 150ms` 或关闭后的 `即时换人`）。点击胶囊即可就地展开迷你浮层，开关延迟换人、自定义 0～1000 毫秒附加延迟区间，或一键切换 `0ms`（即时换人）、`20–60`、`120–200` 快捷预设；浮层不挤压候补席网格，点击外部、再点胶囊或按 `Esc` 即可关闭。
 
-常用快捷键：`Esc` 取消当前预约、放弃延迟框未提交修改或关闭浮层/子窗；`Ctrl+W` 打开心愿单；`F1` 打开暗色分级「使用说明」窗口。
+我方 5 人选好后，敌方可能还在选人。**首批候补英雄在客户端确认初选结束后，统一开始 3 秒冷却。** 之后队友换下的英雄从上架时单独计时。头像右下角显示剩余冷却秒数，**已预约英雄以薄荷绿 2px 边框、左下角「已预约」标识与薄荷绿名称标出**（与心愿单金色 `#1/#2` 顺位角标清晰区分）。
+
+常用快捷键：`Esc` 放弃延迟框未提交修改、关闭浮层/子窗或取消当前预约；`Ctrl+W` 打开心愿单；`F1` 打开暗色分级「使用说明」窗口。
 
 | 点击时 | 工具会怎么做 |
 | --- | --- |
@@ -65,7 +67,7 @@ Windows 免安装，下载后直接双击运行（默认自动请求管理员权
 | 冷却未满 3 秒 | 先等剩余冷却，再等附加延迟 |
 | 冷却已满 3 秒 | 立即发起换人，不加延迟 |
 
-附加延迟只用于预约，默认 **120～200 毫秒**，可调 0～1000 毫秒。上下限相同时使用固定延迟。修改后按回车或移出两个输入框即可保存。候补席上方的「本次 +…ms」显示本次选定的延迟。**[预约期间修改设置](docs/screenshots/delay-edited.png)，从下次预约起生效。**
+附加延迟只用于预约，默认 **120～200 毫秒**，可在延迟浮层中调至 0～1000 毫秒或直接点选预设。上下限相同时使用固定延迟。修改后按回车、移出输入框或关闭浮层即可保存。候补席上方的「本次 +…ms」显示本次选定的延迟。**[预约期间修改设置](docs/screenshots/delay-edited.png)，从下次预约起生效。**
 
 再次点击同一头像可取消预约，点击其他英雄可更换目标。英雄离开候补席后，预约自动取消。
 
@@ -123,7 +125,7 @@ Windows 免安装，下载后直接双击运行（默认自动请求管理员权
 
 ## 本地构建与测试
 
-仓库无需安装 Visual Studio，直接使用 Windows 自带的 .NET Framework 4.x 编译器即可构建（当前版本 `v1.9.1`）：
+仓库无需安装 Visual Studio，直接使用 Windows 自带的 .NET Framework 4.x 编译器即可构建（当前版本 `v1.9.2`）：
 
 - **构建发布版**：运行 `.\build.ps1`，在 `dist\HexSwap.exe` 生成单文件可执行程序（嵌入图标、`requireAdministrator` 管理员清单与 `PerMonitorV2` 高分屏感知，开启 `/warn:4`）。
 - **运行完整测试**：运行 `.\build.ps1 -Test`，基于 `src\app.manifest` 动态生成 `asInvoker` 测试清单编译并执行单元测试与 WPF 窗口自动化测试（本地普通权限终端与 CI 均无需 UAC）。测试产物全部隔离输出至 `output\`，不会覆盖 `dist\HexSwap.exe`。
