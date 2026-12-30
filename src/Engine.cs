@@ -30,8 +30,10 @@ namespace HexSwap
         public bool AutoWishlist { get; set; }
         public bool CheckUpdates { get; set; }
         public string IgnoredUpdateVersion { get; set; }
+        public FloatingOptions Floating { get; set; }
         public Options()
         {
+            Floating = new FloatingOptions();
             AutoAccept = true;
             AutoExit = false;
             Pinned = true;
@@ -73,6 +75,8 @@ namespace HexSwap
 
         public void Normalize()
         {
+            if (Floating == null) Floating = new FloatingOptions();
+            Floating.Normalize();
             if (DelayMinMs < DelayLimitMinMs) DelayMinMs = DelayLimitMinMs;
             else if (DelayMinMs > DelayLimitMaxMs) DelayMinMs = DelayLimitMaxMs;
             if (DelayMaxMs < DelayLimitMinMs) DelayMaxMs = DelayLimitMinMs;
@@ -137,7 +141,11 @@ namespace HexSwap
                         values["AutoAccept"] = values.TryGetValue("Mayhem", out mayhem) && Equals(mayhem, true) &&
                             values.TryGetValue("Aram", out aram) && Equals(aram, true);
                     }
+                    object floating;
+                    values.TryGetValue("Floating", out floating);
+                    values.Remove("Floating");
                     var options = serializer.ConvertToType<Options>(values);
+                    options.Floating = FloatingOptions.Read(floating);
                     options.Normalize();
                     return options;
                 }
@@ -210,7 +218,7 @@ namespace HexSwap
         public const double ChildOwnerInsetDip = 16.0;
         public const int MinimizedCoordinateThreshold = -30000;
 
-        static int FindNearestMonitorIndex(double x, double y, MonitorBounds[] monitors)
+        internal static int FindNearestMonitorIndex(double x, double y, MonitorBounds[] monitors)
         {
             int bestIndex = -1;
             double bestDistSq = double.PositiveInfinity;
@@ -612,6 +620,15 @@ namespace HexSwap
             {
                 ClearReservation("已取消预约" + Name(Reserved), false, true);
             }
+        }
+
+        public void PauseWishlistForMatch()
+        {
+            if (stopped || !settings.AutoWishlist || wishlistPausedForMatch || Phase != "ChampSelect" || !Supported) return;
+            if (ReservedByWishlist) { CancelReservation(); return; }
+            wishlistPausedForMatch = true;
+            Log("本局心愿单自动预约已暂停", false);
+            NotifyChanged();
         }
 
         public void ResumeWishlistForMatch()
@@ -1124,7 +1141,9 @@ namespace HexSwap
                         " · " + ReservationStage(NowMs()) + " · " + Name(Reserved), true, false);
                 }
                 benchReadyAt.Clear();
-                ResetWishlistMatchState();
+                // A transient disconnect or missing selection snapshot is not a new match.
+                // SetFlow resets the pause on a confirmed phase/game change.
+                if (Error == 0 && Phase != "ChampSelect") ResetWishlistMatchState();
                 return;
             }
             Champion me = null;

@@ -111,7 +111,7 @@ namespace HexSwap
             VersionBadge = new TextBlock
             {
                 Name = "HelpVersion",
-                Text = String.IsNullOrWhiteSpace(versionTag) ? "v1.9.2" : versionTag,
+                Text = String.IsNullOrWhiteSpace(versionTag) ? "v1.10.0" : versionTag,
                 FontFamily = MonoFont,
                 FontSize = 11,
                 Foreground = dim,
@@ -176,6 +176,14 @@ namespace HexSwap
                 "点击候补席旁的「心愿单」按钮（或按 Ctrl+W）可按顺位维护有序心愿列表（#1 最优先）。候补席中的心愿英雄始终显示右上角金色 #1/#2 顺位角标与淡金细边。",
                 "开启「心愿单自动预约」（默认关闭）后，出现更高顺位心愿英雄时会自动预约或换人，支持向上升级（如 #2 升至 #1，绝不反向降级），并始终优先顺位最靠前的目标。",
                 "手动预约不会被覆盖；手动换人或取消自动预约后本局自动暂停，可点击「恢复本局」立即恢复，下一局也会自动恢复。"
+            }, dim);
+
+            AddDivider(contentStack);
+
+            AddSection(contentStack, "悬浮候补席", mint, new[]
+            {
+                "点击标题栏悬浮按钮切换。拖动六点手柄或空白区域移动，双击手柄切换横排与竖排。滚轮浏览候补，Ctrl+滚轮调整头像大小。金边数字代表心愿顺位，薄荷绿底条表示已预约。",
+                "右键可锁定位置、设置仅选人显示、管理心愿单、调整延迟或暂停本局自动预约。选择隐藏到托盘后不会自动弹出；双击托盘图标或点击展开按钮恢复主窗口。"
             }, dim);
 
             AddDivider(contentStack);
