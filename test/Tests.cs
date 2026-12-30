@@ -2758,6 +2758,7 @@ class Tests : Demo
         TestUpdaterReplacementScriptAndRollback();
         await TestAutoExitOptionsAndBehavior();
         TestAppManifest();
+        TestFocusVisibleXamlContract();
     }
 
     static void TestAppManifest()
@@ -2791,6 +2792,64 @@ class Tests : Demo
             manifestVersion == asmMatch.Groups[1].Value &&
             manifestVersion == fileMatch.Groups[1].Value,
             "src/app.manifest version matches AssemblyVersion and AssemblyFileVersion (" + manifestVersion + ")");
+    }
+
+    static void TestFocusVisibleXamlContract()
+    {
+        string xamlPath = Path.Combine("src", "Main.xaml");
+        Assert(File.Exists(xamlPath), "src/Main.xaml exists for focus-visible contract check");
+        var doc = new XmlDocument();
+        doc.Load(xamlPath);
+
+        string[] gatedStyleKeys = {
+            "Action", "TitleBarAction", "TitleBarCloseAction", "SecondaryPill",
+            "DangerAction", "QuietStatusAction", "PrimaryAction", "LogText"
+        };
+        foreach (string key in gatedStyleKeys)
+        {
+            var style = doc.SelectSingleNode("//*[local-name()='Style' and @*[local-name()='Key']='" + key + "']");
+            Assert(style != null, "Main.xaml defines style " + key);
+            var bareTriggers = style.SelectNodes(".//*[local-name()='Trigger' and @Property='IsKeyboardFocused']");
+            Assert(bareTriggers == null || bareTriggers.Count == 0,
+                "Style " + key + " has no bare IsKeyboardFocused trigger (must use FocusCue.ShowFocusVisual)");
+            var gatedMulti = style.SelectNodes(
+                ".//*[local-name()='MultiTrigger' and " +
+                ".//*[local-name()='Condition' and @Property='IsKeyboardFocused' and @Value='True'] and " +
+                ".//*[local-name()='Condition' and @Property='local:FocusCue.ShowFocusVisual' and @Value='True']]");
+            Assert(gatedMulti != null && gatedMulti.Count >= 1,
+                "Style " + key + " gates focus visual with IsKeyboardFocused + FocusCue.ShowFocusVisual");
+        }
+
+        // Implicit CheckBox style must also gate with FocusCue.ShowFocusVisual
+        var checkBoxStyle = doc.SelectSingleNode("//*[local-name()='Style' and @TargetType='CheckBox' and not(@*[local-name()='Key'])]");
+        Assert(checkBoxStyle != null, "Main.xaml defines implicit CheckBox style");
+        var checkBoxBare = checkBoxStyle.SelectNodes(".//*[local-name()='Trigger' and @Property='IsKeyboardFocused']");
+        Assert(checkBoxBare == null || checkBoxBare.Count == 0,
+            "CheckBox style has no bare IsKeyboardFocused trigger");
+        var checkBoxMulti = checkBoxStyle.SelectNodes(
+            ".//*[local-name()='MultiTrigger' and " +
+            ".//*[local-name()='Condition' and @Property='IsKeyboardFocused' and @Value='True'] and " +
+            ".//*[local-name()='Condition' and @Property='local:FocusCue.ShowFocusVisual' and @Value='True']]");
+        Assert(checkBoxMulti != null && checkBoxMulti.Count >= 1,
+            "CheckBox style gates focus visual with IsKeyboardFocused + FocusCue.ShowFocusVisual");
+
+        // Implicit TextBox style intentionally retains bare IsKeyboardFocused trigger for text input border
+        var textBoxStyle = doc.SelectSingleNode("//*[local-name()='Style' and @TargetType='TextBox' and not(@*[local-name()='Key'])]");
+        Assert(textBoxStyle != null, "Main.xaml defines implicit TextBox style");
+        var textBoxFocus = textBoxStyle.SelectNodes(".//*[local-name()='Trigger' and @Property='IsKeyboardFocused' and @Value='True']");
+        Assert(textBoxFocus != null && textBoxFocus.Count >= 1,
+            "TextBox style retains active input border on IsKeyboardFocused");
+
+        // Title bar buttons use dedicated TitleBarAction / TitleBarCloseAction styles
+        foreach (string name in new[] { "MoreBtn", "Pin", "Minimize" })
+        {
+            var btn = doc.SelectSingleNode("//*[@*[local-name()='Name']='" + name + "']");
+            Assert(btn != null && btn.Attributes["Style"] != null && btn.Attributes["Style"].Value.Contains("TitleBarAction"),
+                "Title bar button " + name + " uses TitleBarAction");
+        }
+        var exitBtn = doc.SelectSingleNode("//*[@*[local-name()='Name']='Exit']");
+        Assert(exitBtn != null && exitBtn.Attributes["Style"] != null && exitBtn.Attributes["Style"].Value.Contains("TitleBarCloseAction"),
+            "Title bar Exit button uses TitleBarCloseAction");
     }
 
     static async Task TestAutoExitOptionsAndBehavior()

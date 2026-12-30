@@ -25,8 +25,8 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("海克斯秒换")]
 [assembly: AssemblyProduct("HexSwap")]
-[assembly: AssemblyVersion("1.9.0.0")]
-[assembly: AssemblyFileVersion("1.9.0.0")]
+[assembly: AssemblyVersion("1.9.1.0")]
+[assembly: AssemblyFileVersion("1.9.1.0")]
 
 namespace HexSwap
 {
@@ -207,7 +207,15 @@ namespace HexSwap
             this.demo = demo;
             SettingsFile = settingsFile;
             using (var input = Assembly.GetExecutingAssembly().GetManifestResourceStream("Main.xaml"))
-                window = (Window)XamlReader.Load(input);
+            using (var reader = new StreamReader(input))
+            {
+                string xaml = reader.ReadToEnd();
+                string asmName = Assembly.GetExecutingAssembly().GetName().Name;
+                if (asmName != "HexSwap")
+                    xaml = xaml.Replace("clr-namespace:HexSwap;assembly=HexSwap", "clr-namespace:HexSwap;assembly=" + asmName);
+                window = (Window)XamlReader.Parse(xaml);
+            }
+            FocusCue.Attach(window);
             string versionTag = Updater.FormatVersionTag(Updater.GetCurrentAppVersion());
             Label("HistoryVersion").Text = versionTag;
             Label("MenuVersion").Text = versionTag;
@@ -375,7 +383,12 @@ namespace HexSwap
             ButtonOf("Exit").Click += delegate { window.Close(); };
             if (!demo) LaunchGame = () => Task.Run((Func<LaunchResult>)GameLauncher.Start);
             ButtonOf("Launch").Click += async delegate { await StartLeague(); };
-            ButtonOf("Minimize").Click += delegate { SetMoreMenuOpen(false); window.WindowState=WindowState.Minimized; };
+            ButtonOf("Minimize").Click += delegate {
+                SetMoreMenuOpen(false);
+                if (!FocusCue.GetShowFocusVisual(window))
+                    FocusCue.ClearControlFocus(window);
+                window.WindowState = WindowState.Minimized;
+            };
             ButtonOf("MoreBtn").Click += delegate { SetMoreMenuOpen(!IsMoreMenuOpen); };
             ButtonOf("AutoStatusBtn").Click += delegate { SetMoreMenuOpen(true); };
             Find<Border>("MoreMenuBackdrop").MouseLeftButtonDown += delegate { SetMoreMenuOpen(false); };
@@ -864,13 +877,16 @@ namespace HexSwap
             Find<StackPanel>("Empty").Margin = new Thickness(0,0,0,compact ? 0 : 22);
 
             // Unified left alignment baseline across TitleBar, Summary, BenchArea, and HistoryFrame.
-            Find<Grid>("TitleBar").Margin = new Thickness(rail, 0, narrow ? 4 : 6, 0);
+            Find<Grid>("TitleBar").Margin = new Thickness(rail, 0, narrow ? 6 : 8, 0);
             Label("AppTitle").Margin = narrow ? new Thickness(7, 0, 8, 0) : new Thickness(10, 0, 14, 0);
-            double headerBtnW = narrow ? 32 : 36;
-            ButtonOf("MoreBtn").Width = headerBtnW;
-            Find<ToggleButton>("Pin").Width = headerBtnW;
-            ButtonOf("Minimize").Width = headerBtnW;
-            ButtonOf("Exit").Width = headerBtnW;
+            double headerBtnW = narrow ? 32 : 34;
+            double headerBtnH = compact ? 30 : 32;
+            var moreBtn = ButtonOf("MoreBtn");
+            var pinBtn = Find<ToggleButton>("Pin");
+            var minBtn = ButtonOf("Minimize");
+            var exitBtn = ButtonOf("Exit");
+            moreBtn.Width = pinBtn.Width = minBtn.Width = exitBtn.Width = headerBtnW;
+            moreBtn.Height = pinBtn.Height = minBtn.Height = exitBtn.Height = headerBtnH;
 
             var summary = Find<Grid>("Summary");
             summary.Margin = new Thickness(rail, 0, rail, 0);
@@ -950,6 +966,8 @@ namespace HexSwap
                () => GetWindowPixelRect != null ? GetWindowPixelRect() : ReadWindowPixelRect(),
                () => ApplyChildPixelRect);
             panel.ShowActivated = window.ShowActivated;
+            if (FocusCue.GetShowFocusVisual(window))
+                FocusCue.SetShowFocusVisual(panel, true);
             panel.Closed += delegate {
                 if (wishlistWindow == panel) wishlistWindow = null;
                 if (window.IsLoaded && window.IsVisible && window.ShowActivated)
@@ -977,6 +995,8 @@ namespace HexSwap
                 () => GetWindowPixelRect != null ? GetWindowPixelRect() : ReadWindowPixelRect(),
                 () => ApplyChildPixelRect);
             help.ShowActivated = window.ShowActivated;
+            if (FocusCue.GetShowFocusVisual(window))
+                FocusCue.SetShowFocusVisual(help, true);
             help.Closed += delegate {
                 if (helpWindow == help) helpWindow = null;
                 if (window.IsLoaded && window.IsVisible && window.ShowActivated)
