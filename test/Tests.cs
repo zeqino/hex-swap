@@ -10,9 +10,11 @@ using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
+using System.Xml;
 using HexSwap;
 
 class Tests : Demo
@@ -2754,6 +2756,377 @@ class Tests : Demo
         TestUpdaterUrlWhitelistAndCleanup();
         await TestUpdaterEndToEndHttpAndVerification();
         TestUpdaterReplacementScriptAndRollback();
+        await TestAutoExitOptionsAndBehavior();
+        TestAppManifest();
+    }
+
+    static void TestAppManifest()
+    {
+        string manifestPath = Path.Combine("src", "app.manifest");
+        Assert(File.Exists(manifestPath), "src/app.manifest exists at repository root");
+        var doc = new XmlDocument();
+        doc.Load(manifestPath);
+
+        var idNode = doc.SelectSingleNode("/*[local-name()='assembly']/*[local-name()='assemblyIdentity']");
+        var levelNode = doc.SelectSingleNode("//*[local-name()='requestedExecutionLevel']");
+        var dpiNode = doc.SelectSingleNode("//*[local-name()='dpiAwareness']");
+
+        Assert(idNode != null && levelNode != null && dpiNode != null,
+            "src/app.manifest defines assemblyIdentity, requestedExecutionLevel, and dpiAwareness");
+
+        string manifestVersion = idNode.Attributes["version"] != null ? idNode.Attributes["version"].Value : "";
+        string level = levelNode.Attributes["level"] != null ? levelNode.Attributes["level"].Value : "";
+        string uiAccess = levelNode.Attributes["uiAccess"] != null ? levelNode.Attributes["uiAccess"].Value : "";
+        string dpi = dpiNode.InnerText != null ? dpiNode.InnerText.Trim() : "";
+
+        Assert(level == "requireAdministrator" && uiAccess == "false",
+            "src/app.manifest requests requireAdministrator with uiAccess=false");
+        Assert(dpi.IndexOf("PerMonitorV2", StringComparison.Ordinal) >= 0,
+            "src/app.manifest declares PerMonitorV2 dpiAwareness");
+
+        string appSource = File.ReadAllText(Path.Combine("src", "App.cs"), Encoding.UTF8);
+        var asmMatch = Regex.Match(appSource, @"\[assembly:\s*AssemblyVersion\(""(\d+\.\d+\.\d+\.\d+)""\)\]");
+        var fileMatch = Regex.Match(appSource, @"\[assembly:\s*AssemblyFileVersion\(""(\d+\.\d+\.\d+\.\d+)""\)\]");
+        Assert(asmMatch.Success && fileMatch.Success &&
+            manifestVersion == asmMatch.Groups[1].Value &&
+            manifestVersion == fileMatch.Groups[1].Value,
+            "src/app.manifest version matches AssemblyVersion and AssemblyFileVersion (" + manifestVersion + ")");
+    }
+
+    static async Task TestAutoExitOptionsAndBehavior()
+    {
+        // 1. Options.AutoExit defaults false, serializes cleanly, and stays false on legacy/corrupt config
+        var defaults = new Options();
+        Assert(!defaults.AutoExit, "Options.AutoExit defaults to false");
+        string cfg = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(cfg, "{\"AutoAccept\":true,\"AutoReturn\":true,\"Pinned\":true}");
+            var legacy = Options.Read(cfg);
+            Assert(!legacy.AutoExit, "legacy settings.json without AutoExit defaults to false");
+
+            legacy.AutoExit = true;
+            legacy.Save(cfg);
+            string raw = File.ReadAllText(cfg);
+            var reloaded = Options.Read(cfg);
+            Assert(raw.Contains("AutoExit") && reloaded.AutoExit, "Options persists AutoExit=true");
+
+            File.WriteAllText(cfg, "{broken");
+            Assert(!Options.Read(cfg).AutoExit, "corrupt settings.json fails closed with AutoExit=false");
+        }
+        finally { File.Delete(cfg); }
+
+        // 2. Never connected to LCU -> AutoExit=true must NEVER trigger exit
+        {
+            long now = 1000;
+            int exits = 0;
+            var prefs = new Options { AutoAccept = false, AutoExit = true };
+            using (var engine = new Engine(() => { throw new ClientError(-1); }, prefs))
+            {
+                engine.NowMs = () => now;
+                engine.AutoExitGraceMs = 6000;
+                engine.AutoExitPollMs = 1000;
+                engine.IsGameRunning = () => false;
+                engine.DelayAsync = (ms, ct) => { now += ms; return Task.FromResult(0); };
+                engine.AutoExitRequested = () => exits++;
+
+                await engine.Poll();
+                await engine.Poll();
+                await Task.Delay(20);
+                Assert(exits == 0 && engine.AutoExitState == AutoExitStatus.Idle,
+                    "AutoExit never triggers before connecting to LCU at least once");
+            }
+        }
+
+        // 3. Enabling AutoExit while already disconnected must NOT immediately exit;
+        //    it arms on the next connect -> disconnect transition.
+        {
+            bool online = true;
+            long now = 1000;
+            int exits = 0;
+            var demo = new Demo { Session = new Flow { phase = "Lobby", gameData = new GameData { queue = new QueueInfo { id = 2400 } } } };
+            var prefs = new Options { AutoAccept = false, AutoExit = false };
+            Func<IClient> discover = () => {
+                if (!online) throw new ClientError(-1);
+                return demo;
+            };
+            using (var engine = new Engine(discover, prefs))
+            {
+                engine.NowMs = () => now;
+                engine.AutoExitGraceMs = 6000;
+                engine.AutoExitPollMs = 1000;
+                engine.IsGameRunning = () => false;
+                engine.DelayAsync = (ms, ct) => { now += ms; return Task.FromResult(0); };
+                engine.AutoExitRequested = () => exits++;
+
+                await engine.Poll();
+                Assert(engine.Error == 0, "connected before first disconnect");
+
+                // Disconnect while AutoExit is OFF
+                online = false;
+                demo.Session = null; // still uses existing client until client fails
+            }
+            // Use a disconnectable client wrapper so active Poll() throws cleanly on disconnect
+            var failClient = new DisconnectableDemo();
+            prefs = new Options { AutoAccept = false, AutoExit = false };
+            now = 1000;
+            exits = 0;
+            using (var engine = new Engine(() => {
+                if (failClient.Disconnected) throw new ClientError(-1);
+                return failClient;
+            }, prefs))
+            {
+                engine.NowMs = () => now;
+                engine.AutoExitGraceMs = 6000;
+                engine.AutoExitPollMs = 1000;
+                engine.IsGameRunning = () => false;
+                engine.DelayAsync = (ms, ct) => { now += ms; return Task.FromResult(0); };
+                engine.AutoExitRequested = () => exits++;
+
+                await engine.Poll();
+                Assert(engine.Error == 0, "AutoExit toggle-while-disconnected: initial connect");
+
+                failClient.Disconnected = true;
+                await engine.Poll();
+                Assert(engine.Error != 0 && exits == 0, "disconnect with AutoExit=false does not trigger exit");
+
+                // User enables AutoExit while disconnected -> must NOT exit immediately
+                prefs.AutoExit = true;
+                engine.UpdateAutoExit();
+                await engine.Poll();
+                await Task.Delay(20);
+                Assert(exits == 0 && engine.AutoExitState == AutoExitStatus.Idle,
+                    "enabling AutoExit while disconnected does not trigger immediate exit");
+
+                // Reconnect, then disconnect again -> now triggers after grace period
+                failClient.Disconnected = false;
+                await engine.Poll();
+                Assert(engine.Error == 0, "reconnected to arm AutoExit");
+
+                failClient.Disconnected = true;
+                await engine.Poll();
+                Assert(exits == 1 && engine.AutoExitState == AutoExitStatus.Triggered && now >= 7000,
+                    "subsequent connect -> disconnect with AutoExit=true triggers after grace period");
+            }
+        }
+
+        // 4. Connected -> disconnected with game processes exited -> triggers after grace period
+        {
+            var failClient = new DisconnectableDemo();
+            var prefs = new Options { AutoAccept = false, AutoExit = true };
+            long now = 5000;
+            int exits = 0;
+            var logs = new List<string>();
+            using (var engine = new Engine(() => {
+                if (failClient.Disconnected) throw new ClientError(-1);
+                return failClient;
+            }, prefs))
+            {
+                engine.NowMs = () => now;
+                engine.AutoExitGraceMs = 6000;
+                engine.AutoExitPollMs = 1000;
+                engine.IsGameRunning = () => false;
+                engine.DelayAsync = (ms, ct) => { now += ms; return Task.FromResult(0); };
+                engine.Log = (msg, err) => logs.Add(msg);
+                engine.AutoExitRequested = () => exits++;
+
+                await engine.Poll();
+                failClient.Disconnected = true;
+                await engine.Poll();
+                Assert(exits == 1 && now == 11000 && engine.AutoExitState == AutoExitStatus.Triggered &&
+                    logs.Any(m => m.Contains("6 秒后自动退出")),
+                    "connected -> disconnected with no game processes triggers auto-exit after full 6000ms grace period");
+            }
+        }
+
+        // 5. LCU reconnects during grace period -> cancels exit
+        {
+            var failClient = new DisconnectableDemo();
+            var prefs = new Options { AutoAccept = false, AutoExit = true };
+            long now = 2000;
+            int exits = 0;
+            var gate = new TaskCompletionSource<bool>();
+            var logs = new List<string>();
+            using (var engine = new Engine(() => {
+                if (failClient.Disconnected) throw new ClientError(-1);
+                return failClient;
+            }, prefs))
+            {
+                engine.NowMs = () => now;
+                engine.AutoExitGraceMs = 6000;
+                engine.AutoExitPollMs = 1000;
+                engine.IsGameRunning = () => false;
+                engine.DelayAsync = async (ms, ct) => {
+                    using (ct.Register(() => gate.TrySetCanceled()))
+                        await gate.Task;
+                    now += ms;
+                };
+                engine.Log = (msg, err) => logs.Add(msg);
+                engine.AutoExitRequested = () => exits++;
+
+                await engine.Poll();
+                failClient.Disconnected = true;
+                await engine.Poll();
+                Assert(engine.AutoExitState == AutoExitStatus.CountingDown && exits == 0,
+                    "entered grace countdown on disconnect");
+
+                failClient.Disconnected = false;
+                await engine.Poll();
+                gate.TrySetResult(true);
+                await Task.Delay(20);
+                Assert(exits == 0 && engine.AutoExitState == AutoExitStatus.Idle &&
+                    logs.Any(m => m.Contains("重新连接") && m.Contains("取消自动退出")),
+                    "LCU reconnect during grace period cancels auto-exit cleanly");
+            }
+        }
+
+        // 6. Low-spec mode: League of Legends match process still running -> does NOT exit until match process also exits
+        {
+            var failClient = new DisconnectableDemo();
+            var prefs = new Options { AutoAccept = false, AutoExit = true };
+            long now = 1000;
+            int exits = 0;
+            bool matchRunning = true;
+            var stepGates = new Queue<TaskCompletionSource<bool>>();
+            using (var engine = new Engine(() => {
+                if (failClient.Disconnected) throw new ClientError(-1);
+                return failClient;
+            }, prefs))
+            {
+                engine.NowMs = () => now;
+                engine.AutoExitGraceMs = 2000;
+                engine.AutoExitPollMs = 1000;
+                engine.IsGameRunning = () => matchRunning;
+                engine.DelayAsync = async (ms, ct) => {
+                    var tcs = new TaskCompletionSource<bool>();
+                    stepGates.Enqueue(tcs);
+                    using (ct.Register(() => tcs.TrySetCanceled()))
+                        await tcs.Task;
+                    now += ms;
+                };
+                engine.AutoExitRequested = () => exits++;
+
+                await engine.Poll();
+                failClient.Disconnected = true;
+                await engine.Poll();
+                Assert(engine.AutoExitState == AutoExitStatus.WaitingForGameExit && exits == 0,
+                    "low-spec mode: LCU disconnect while League of Legends runs stays in WaitingForGameExit without exiting");
+
+                // Several poll ticks while match process is still running -> still never exits
+                for (int i = 0; i < 3; i++)
+                {
+                    Assert(stepGates.Count == 1, "low-spec wait tick queued");
+                    stepGates.Dequeue().SetResult(true);
+                    await Task.Delay(10);
+                    Assert(engine.AutoExitState == AutoExitStatus.WaitingForGameExit && exits == 0,
+                        "low-spec mode continues waiting while game process is alive");
+                }
+
+                // Match process exits -> transitions to CountingDown, then mid-grace game restarts once -> aborts back to waiting!
+                matchRunning = false;
+                stepGates.Dequeue().SetResult(true);
+                await Task.Delay(10);
+                Assert(engine.AutoExitState == AutoExitStatus.CountingDown && exits == 0,
+                    "transitions to CountingDown once game process exits");
+
+                matchRunning = true;
+                stepGates.Dequeue().SetResult(true);
+                await Task.Delay(10);
+                Assert(engine.AutoExitState == AutoExitStatus.WaitingForGameExit && exits == 0,
+                    "game process appearing during grace period aborts countdown back to WaitingForGameExit");
+
+                // Finally match process exits permanently -> grace period elapses -> triggers exit!
+                matchRunning = false;
+                stepGates.Dequeue().SetResult(true);
+                await Task.Delay(10);
+                Assert(engine.AutoExitState == AutoExitStatus.CountingDown && exits == 0,
+                    "re-enters CountingDown after match process finally exits");
+
+                while (stepGates.Count > 0 && exits == 0)
+                {
+                    stepGates.Dequeue().SetResult(true);
+                    await Task.Delay(10);
+                }
+                Assert(exits == 1 && engine.AutoExitState == AutoExitStatus.Triggered,
+                    "low-spec mode triggers auto-exit only after both LCU and League of Legends exit and grace period completes");
+            }
+        }
+
+        // 7. Disabling AutoExit switch during grace period -> cancels exit
+        {
+            var failClient = new DisconnectableDemo();
+            var prefs = new Options { AutoAccept = false, AutoExit = true };
+            long now = 1000;
+            int exits = 0;
+            var gate = new TaskCompletionSource<bool>();
+            using (var engine = new Engine(() => {
+                if (failClient.Disconnected) throw new ClientError(-1);
+                return failClient;
+            }, prefs))
+            {
+                engine.NowMs = () => now;
+                engine.AutoExitGraceMs = 6000;
+                engine.AutoExitPollMs = 1000;
+                engine.IsGameRunning = () => false;
+                engine.DelayAsync = async (ms, ct) => {
+                    using (ct.Register(() => gate.TrySetCanceled()))
+                        await gate.Task;
+                    now += ms;
+                };
+                engine.AutoExitRequested = () => exits++;
+
+                await engine.Poll();
+                failClient.Disconnected = true;
+                await engine.Poll();
+                Assert(engine.AutoExitState == AutoExitStatus.CountingDown && exits == 0,
+                    "AutoExit counting down before user turns toggle off");
+
+                prefs.AutoExit = false;
+                engine.UpdateAutoExit();
+                gate.TrySetResult(true);
+                await Task.Delay(20);
+                Assert(exits == 0 && engine.AutoExitState == AutoExitStatus.Idle,
+                    "disabling AutoExit during grace period cancels auto-exit");
+            }
+        }
+
+        // 8. CanAutoExit returning false (e.g. applying update) prevents and cancels auto-exit
+        {
+            var failClient = new DisconnectableDemo();
+            var prefs = new Options { AutoAccept = false, AutoExit = true };
+            long now = 1000;
+            int exits = 0;
+            bool updating = true;
+            using (var engine = new Engine(() => {
+                if (failClient.Disconnected) throw new ClientError(-1);
+                return failClient;
+            }, prefs))
+            {
+                engine.NowMs = () => now;
+                engine.AutoExitGraceMs = 2000;
+                engine.AutoExitPollMs = 500;
+                engine.IsGameRunning = () => false;
+                engine.CanAutoExit = () => !updating;
+                engine.DelayAsync = (ms, ct) => { now += ms; return Task.FromResult(0); };
+                engine.AutoExitRequested = () => exits++;
+
+                await engine.Poll();
+                failClient.Disconnected = true;
+                await engine.Poll();
+                Assert(exits == 0 && engine.AutoExitState == AutoExitStatus.Idle,
+                    "CanAutoExit=false blocks auto-exit while update is applying");
+            }
+        }
+    }
+
+    sealed class DisconnectableDemo : Demo
+    {
+        public bool Disconnected;
+        public override Task<Flow> GameFlow()
+        {
+            if (Disconnected) throw new ClientError(-6);
+            return base.GameFlow();
+        }
     }
 
     static string ComputeSha256Hex(byte[] data)

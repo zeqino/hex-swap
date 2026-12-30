@@ -110,7 +110,7 @@ namespace HexSwap
             VersionBadge = new TextBlock
             {
                 Name = "HelpVersion",
-                Text = String.IsNullOrWhiteSpace(versionTag) ? "v1.8.2" : versionTag,
+                Text = String.IsNullOrWhiteSpace(versionTag) ? "v1.9.0" : versionTag,
                 FontFamily = MonoFont,
                 FontSize = 11,
                 Foreground = dim,
@@ -180,7 +180,7 @@ namespace HexSwap
             AddSection(contentStack, "智能置顶与自动操作", mint, new[]
             {
                 "未检测到客户端时，点击「启动英雄联盟」可通过本机 WeGame 启动国服；登录、验证、选区与更新请在 WeGame 内完成。",
-                "客户端空闲时可点击「创建海克斯房」建房（保留现有队伍，需手动开始匹配）。点击标题栏右上角设置图标（⚙）或顶部状态回显，可开关「自动接受对局」（默认开启）与「自动返回房间」（默认关闭，结算页 3 秒后尝试回房，可能跳过点赞；倒计时期间可直接点击按钮或关闭开关取消），两者由海克斯大乱斗与普通大乱斗共用。",
+                "客户端空闲时可点击「创建海克斯房」建房（保留现有队伍，需手动开始匹配）。点击标题栏右上角设置图标（⚙）或顶部状态回显，可开关「自动接受对局」（默认开启）、「自动返回房间」（默认关闭，结算页 3 秒后尝试回房，可能跳过点赞；倒计时期间可直接点击按钮或关闭开关取消）与「随游戏自动退出」（默认关闭，仅在本次已连接过客户端后生效，确认客户端与对局进程均退出并经过短暂宽限期后自动关闭本工具，低配模式进对局、瞬断重连、未启动游戏或正在更新时不会误关）。",
                 "窗口拖拽后自动记住多屏坐标并防越界还原。标题栏图钉可切换置顶（默认开启）；进入对局后会自动取消置顶并沉底，对局结束后自动恢复。"
             }, dim);
 
@@ -197,7 +197,8 @@ namespace HexSwap
 
             AddSection(contentStack, "权限与免责声明", dim, new[]
             {
-                "若已登录却提示权限不足，请以与游戏客户端相同的权限运行本工具。第三方自动化可能违反游戏规则并带来账号处罚风险，请遵守所在区服规范。",
+                "直接双击 HexSwap.exe 会自动请求管理员权限，在 UAC 弹窗点击「是」即可直接连接国服 WeGame/英雄联盟客户端，无需每次手动右键「以管理员身份运行」。若仍提示权限不足，请确认已退出旧实例并以管理员权限重新启动。",
+                "本工具仅通过英雄联盟本地接口（LCU API）交互，不修改游戏文件、不向游戏进程注入代码。第三方自动化可能违反游戏规则并带来账号处罚风险，请遵守所在区服规范。",
                 "HexSwap is not endorsed by Riot Games and does not reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games and all associated properties are trademarks or registered trademarks of Riot Games, Inc."
             }, dim, lastSmall: true);
 

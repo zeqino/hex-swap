@@ -219,6 +219,7 @@ class WindowTests
         var menu = (Border)w.FindName("MoreMenu");
         var accept = (CheckBox)w.FindName("AutoAccept");
         var ret = (CheckBox)w.FindName("AutoReturn");
+        var autoExit = (CheckBox)w.FindName("AutoExit");
         var checkUpdates = (CheckBox)w.FindName("CheckUpdates");
         var checkBtn = (Button)w.FindName("CheckUpdateBtn");
         var helpBtn = (Button)w.FindName("Help");
@@ -227,6 +228,7 @@ class WindowTests
         CheckInsideWindow(w, menu, modeLabel + ":MoreMenu");
         CheckInsideWindow(w, accept, modeLabel + ":AutoAccept");
         CheckInsideWindow(w, ret, modeLabel + ":AutoReturn");
+        CheckInsideWindow(w, autoExit, modeLabel + ":AutoExit");
         CheckInsideWindow(w, checkUpdates, modeLabel + ":CheckUpdates");
         CheckInsideWindow(w, checkBtn, modeLabel + ":CheckUpdateBtn");
         CheckInsideWindow(w, helpBtn, modeLabel + ":Help");
@@ -234,6 +236,7 @@ class WindowTests
         Check(scroll.ScrollableHeight == 0);
         CheckHit(w, accept);
         CheckHit(w, ret);
+        CheckHit(w, autoExit);
         CheckHit(w, checkUpdates);
         CheckHit(w, checkBtn);
         CheckHit(w, helpBtn);
@@ -519,8 +522,14 @@ class WindowTests
 
     sealed class Preview : Demo
     {
+        public bool Disconnected;
         public bool RejectReturn;
         public TaskCompletionSource<bool> LobbyCheck;
+        public override Task<Flow> GameFlow()
+        {
+            if (Disconnected) throw new ClientError(-6);
+            return base.GameFlow();
+        }
         public override Task<bool> CanCreateLobby()
         {
             return LobbyCheck == null ? base.CanCreateLobby() : LobbyCheck.Task;
@@ -1629,7 +1638,7 @@ class WindowTests
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         var help = app.HelpPanel;
         Check(help != null && help.IsVisible && !app.IsMoreMenuOpen && help.Background == field &&
-            help.VersionBadge.Text == "v1.8.2" && help.BodyScroll != null);
+            help.VersionBadge.Text == "v1.9.0" && help.BodyScroll != null);
 
         // v1.8.2: HelpWindow also stays inside regular (466x528) and compact (390x378) owner heights
         var origMonitors = app.GetMonitors;
@@ -1709,7 +1718,7 @@ class WindowTests
             "AutoStatusBtn", "CancelReturn", "ResumeWishlist",
             "UpdateBadgeBtn", "UpdateNowBtn", "UpdateNotesBtn", "IgnoreUpdateBtn", "CancelUpdateBtn", "CloseUpdateBtn",
             "CheckUpdateBtn", "Help",
-            "DelaySwap", "AutoAccept", "AutoReturn", "CheckUpdates"
+            "DelaySwap", "AutoAccept", "AutoReturn", "AutoExit", "CheckUpdates"
         };
         foreach (string name in mainControls)
             CheckInteractiveCursor((Control)w.FindName(name), "Main." + name);
@@ -1800,6 +1809,199 @@ class WindowTests
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
 
         Console.WriteLine("PASS hover cursor consistency: all enabled interactive controls use Hand, disabled fall back to Arrow, inputs/labels stay default");
+    }
+
+    static async Task TestAutoExitUiAndFlows()
+    {
+        var tempSettings = Path.Combine(Path.GetFullPath("output"), "autoexit-settings-" + Guid.NewGuid().ToString("N") + ".json");
+        var client = new Preview { Session = new Flow { phase = "None", gameData = new GameData() } };
+        var app = new App(true, client, tempSettings);
+        var w = app.window;
+        w.ShowActivated = false;
+        w.ShowInTaskbar = false;
+        w.WindowStartupLocation = WindowStartupLocation.Manual;
+        w.Left = -9000;
+        w.Top = -9000;
+        try
+        {
+            var loaded = new TaskCompletionSource<bool>();
+            w.Loaded += delegate { loaded.TrySetResult(true); };
+            w.Show();
+            await loaded.Task;
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            var accept = (CheckBox)w.FindName("AutoAccept");
+            var ret = (CheckBox)w.FindName("AutoReturn");
+            var autoExit = (CheckBox)w.FindName("AutoExit");
+            var autoStatusBtn = (Button)w.FindName("AutoStatusBtn");
+            var autoStatusText = (TextBlock)w.FindName("AutoStatusText");
+            var createBtn = (Button)w.FindName("CreateLobby");
+            var reason = (TextBlock)w.FindName("Reason");
+            var conn = (TextBlock)w.FindName("Connection");
+
+            // 1. Default AutoExit=false, toggle persistence, and all 8 combinations of 3-item status echo
+            Check(autoExit.IsChecked == false && !app.options.AutoExit);
+            app.SetMoreMenuOpen(true);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            VerifyMoreMenuBounds(w, "autoexit-regular-466x528");
+
+            var acceptPeer = (IToggleProvider)new CheckBoxAutomationPeer(accept);
+            var returnPeer = (IToggleProvider)new CheckBoxAutomationPeer(ret);
+            var exitPeer = (IToggleProvider)new CheckBoxAutomationPeer(autoExit);
+
+            // Toggle AutoExit ON and verify persistence
+            exitPeer.Toggle();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.options.AutoExit && Options.Read(tempSettings).AutoExit &&
+                autoStatusText.Text == "已开：自动接受 · 随游戏退出");
+
+            // All 3 ON -> verify zero truncation & non-overlap with CreateLobby in both 466x528 and 390x378
+            returnPeer.Toggle();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.options.AutoAccept && app.options.AutoReturn && app.options.AutoExit &&
+                autoStatusText.Text == "已开：自动接受 · 自动回房 · 随游戏退出");
+            await app.engine.Poll();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(createBtn.IsEnabled);
+
+            app.SetMoreMenuOpen(false);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            foreach (var sz in new[] { new Size(1024, 768), new Size(390, 378) })
+            {
+                app.FitWorkArea(sz);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                w.UpdateLayout();
+                CheckInsideWindow(w, autoStatusBtn, "all3:" + sz.Width + ":AutoStatusBtn");
+                CheckInsideWindow(w, createBtn, "all3:" + sz.Width + ":CreateLobby");
+                CheckHit(w, autoStatusBtn);
+                CheckHit(w, createBtn);
+                var measured = new TextBlock { Text = autoStatusText.Text, FontSize = autoStatusText.FontSize, FontFamily = autoStatusText.FontFamily };
+                measured.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                Check(measured.DesiredSize.Width <= autoStatusText.ActualWidth + 0.5);
+                var statusTl = autoStatusBtn.TranslatePoint(new Point(0, 0), w);
+                var statusBr = autoStatusBtn.TranslatePoint(new Point(autoStatusBtn.ActualWidth, autoStatusBtn.ActualHeight), w);
+                var createTl = createBtn.TranslatePoint(new Point(0, 0), w);
+                var createBr = createBtn.TranslatePoint(new Point(createBtn.ActualWidth, createBtn.ActualHeight), w);
+                bool overlap = !(statusBr.X <= createTl.X || createBr.X <= statusTl.X ||
+                                 statusBr.Y <= createTl.Y || createBr.Y <= statusTl.Y);
+                Check(!overlap);
+
+                app.SetMoreMenuOpen(true);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                VerifyMoreMenuBounds(w, "all3-" + (int)w.ActualWidth + "x" + (int)w.ActualHeight);
+                app.SetMoreMenuOpen(false);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            }
+            app.FitWorkArea(new Size(1024, 768));
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            // Check remaining combinations: AutoReturn+AutoExit, AutoExit-only, none
+            app.SetMoreMenuOpen(true);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            acceptPeer.Toggle();
+            Check(autoStatusText.Text == "已开：自动回房 · 随游戏退出");
+            returnPeer.Toggle();
+            Check(autoStatusText.Text == "已开：随游戏退出");
+            exitPeer.Toggle();
+            Check(!app.options.AutoExit && !Options.Read(tempSettings).AutoExit &&
+                autoStatusBtn.Visibility == Visibility.Collapsed && autoStatusText.Text == "");
+            // Re-enable AutoExit for exit-behavior tests
+            exitPeer.Toggle();
+            app.SetMoreMenuOpen(false);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            // 2. While applyingUpdate == true, disconnecting does NOT trigger RequestAppExit
+            int exitCalls = 0;
+            long now = 10000;
+            app.AutoExitEnabled = true;
+            app.RequestAppExit = () => exitCalls++;
+            app.engine.NowMs = () => now;
+            app.engine.AutoExitGraceMs = 3000;
+            app.engine.AutoExitPollMs = 500;
+            app.engine.IsGameRunning = () => false;
+            app.engine.DelayAsync = (ms, ct) => { now += ms; return Task.FromResult(0); };
+
+            var release = new UpdateInfo
+            {
+                TagName = "v2.0.0",
+                Version = new Version(2, 0, 0, 0),
+                ReleaseUrl = "https://github.com/zeqino/hex-swap/releases/tag/v2.0.0",
+                ExeDownloadUrl = "https://github.com/zeqino/hex-swap/releases/download/v2.0.0/HexSwap.exe",
+                SumsDownloadUrl = "https://github.com/zeqino/hex-swap/releases/download/v2.0.0/SHA256SUMS.txt",
+                ExeSize = 5120000
+            };
+            var dlGate = new TaskCompletionSource<UpdateApplyResult>();
+            var fakeUpdater = new FakeUpdater(new Version(1, 9, 0, 0))
+            {
+                OnCheck = ct => Task.FromResult(new UpdateCheckResult
+                {
+                    Status = UpdateCheckStatus.UpdateAvailable,
+                    CurrentVersion = new Version(1, 9, 0, 0),
+                    Latest = release
+                }),
+                OnDownload = (rel, exePath, onProg, ct) => {
+                    onProg(new UpdateProgress { Stage = UpdateStage.DownloadingBinary, Percent = 30, BytesReceived = 1500000, TotalBytes = 5000000 });
+                    ct.Register(() => dlGate.TrySetCanceled());
+                    return dlGate.Task;
+                }
+            };
+            app.UpdaterClient = fakeUpdater;
+            app.GetCurrentExecutablePath = () => @"C:\Temp\HexSwap.exe";
+
+            await app.CheckForUpdatesAsync(true);
+            var updateTask = app.ApplyUpdateAsync();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            // Disconnect while applyingUpdate is active -> blocked!
+            client.Disconnected = true;
+            await app.engine.Poll();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(exitCalls == 0 && app.engine.AutoExitState == AutoExitStatus.Idle);
+
+            // Cancel update download cleanly
+            app.CancelUpdateDownload();
+            await updateTask;
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            // 3. Reconnect, disconnect with gated countdown -> verify visible countdown UI, then cancel via toggle
+            client.Disconnected = false;
+            await app.engine.Poll();
+            var countdownGate = new TaskCompletionSource<bool>();
+            app.engine.DelayAsync = async (ms, ct) => {
+                using (ct.Register(() => countdownGate.TrySetCanceled()))
+                    await countdownGate.Task;
+                now += ms;
+            };
+            client.Disconnected = true;
+            await app.engine.Poll();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.engine.AutoExitState == AutoExitStatus.CountingDown &&
+                reason.Text.Contains("游戏已退出") && reason.Text.Contains("3 秒后自动退出") &&
+                conn.Text == "即将退出" && exitCalls == 0);
+
+            // Cancel countdown by toggling AutoExit OFF
+            autoExit.IsChecked = false;
+            countdownGate.TrySetResult(true);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.engine.AutoExitState == AutoExitStatus.Idle && exitCalls == 0);
+
+            // 4. Non-updating state: connect -> disconnect with AutoExit ON -> triggers RequestAppExit callback once
+            autoExit.IsChecked = true;
+            client.Disconnected = false;
+            await app.engine.Poll();
+            app.engine.DelayAsync = (ms, ct) => { now += ms; return Task.FromResult(0); };
+            client.Disconnected = true;
+            await app.engine.Poll();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(exitCalls == 1 && app.engine.AutoExitState == AutoExitStatus.Triggered);
+
+            Console.WriteLine("PASS AutoExit UI: 3-switch echo (0 truncation in 466x528 & 390x378), MoreMenu bounds, applyingUpdate guard, countdown UI & exit callback");
+        }
+        finally
+        {
+            w.Close();
+            if (File.Exists(tempSettings)) File.Delete(tempSettings);
+        }
     }
 
     [STAThread]
@@ -2048,6 +2250,7 @@ class WindowTests
                 await TestUpdaterUiAndFlows(app);
                 await TestHelpWindowAndA11y(app);
                 await TestCursorConsistency(app, demo);
+                await TestAutoExitUiAndFlows();
                 TestSmartTopmost(app,demo);
                 await TestWindowPositionMemory();
                 app.engine.Error=-3;

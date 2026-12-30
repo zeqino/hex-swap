@@ -25,8 +25,8 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("海克斯秒换")]
 [assembly: AssemblyProduct("HexSwap")]
-[assembly: AssemblyVersion("1.8.2.0")]
-[assembly: AssemblyFileVersion("1.8.2.0")]
+[assembly: AssemblyVersion("1.9.0.0")]
+[assembly: AssemblyFileVersion("1.9.0.0")]
 
 namespace HexSwap
 {
@@ -78,6 +78,7 @@ namespace HexSwap
         internal int AutoUpdateDelayMs = 2500;
         internal int UpToDateAutoDismissMs = 4500;
         internal bool AutoUpdateEnabled;
+        internal bool AutoExitEnabled;
         bool ownsUpdaterClient;
         bool windowClosed;
         bool checkingUpdate;
@@ -219,6 +220,7 @@ namespace HexSwap
             ApplyWindowPixelRect = WriteWindowPixelRect;
             SendToBottom = DefaultSendToBottom;
             AutoUpdateEnabled = !demo;
+            AutoExitEnabled = !demo;
             if (!demo)
             {
                 UpdaterClient = new Updater();
@@ -233,6 +235,21 @@ namespace HexSwap
             updateCts = new CancellationTokenSource();
             heroes = new HeroCatalog(demo ? null : Path.Combine(Path.GetDirectoryName(file),"heroes"));
             engine = new Engine(demo ? (Func<IClient>)(() => preview ?? new Demo()) : LeagueClient.Connect,options);
+            if (demo) engine.IsGameRunning = () => false;
+            engine.CanAutoExit = () => !applyingUpdate;
+            engine.AutoExitRequested = delegate {
+                Action trigger = delegate {
+                    if (windowClosed || applyingUpdate) return;
+                    if (!AutoExitEnabled)
+                    {
+                        Log("演示模式：已触发随游戏自动退出（演示模式不会关闭窗口）", false);
+                        return;
+                    }
+                    if (RequestAppExit != null) RequestAppExit();
+                };
+                if (window.Dispatcher.CheckAccess()) trigger();
+                else window.Dispatcher.BeginInvoke(trigger);
+            };
             heroes.Updated = id => {
                 if (id == 0 || id == engine.Current)
                 {
@@ -419,6 +436,17 @@ namespace HexSwap
             };
             autoReturn.Checked += onReturnToggle;
             autoReturn.Unchecked += onReturnToggle;
+            var autoExit = Find<CheckBox>("AutoExit");
+            autoExit.IsChecked = options.AutoExit;
+            RoutedEventHandler onAutoExitToggle = delegate {
+                options.AutoExit = autoExit.IsChecked == true;
+                Log(options.AutoExit ? "已开启随游戏自动退出" : "已关闭随游戏自动退出", false);
+                Save();
+                engine.UpdateAutoExit();
+                Render();
+            };
+            autoExit.Checked += onAutoExitToggle;
+            autoExit.Unchecked += onAutoExitToggle;
             var delaySwap = Find<CheckBox>("DelaySwap");
             delaySwap.IsChecked = options.DelaySwap;
             RoutedEventHandler onDelayToggle = delegate {
@@ -855,6 +883,12 @@ namespace HexSwap
             createBtn.Padding = narrow ? new Thickness(12, 0, 12, 0) : new Thickness(16, 0, 16, 0);
             createBtn.FontSize = narrow ? 12 : 13;
 
+            var currentLabel = Label("Current");
+            currentLabel.TextWrapping = compact ? TextWrapping.NoWrap : TextWrapping.Wrap;
+            currentLabel.MaxHeight = compact ? 28 : 48;
+            var autoStatusBtn = ButtonOf("AutoStatusBtn");
+            autoStatusBtn.Margin = compact ? new Thickness(-6, 0, 0, -2) : new Thickness(-6, 1, 0, -2);
+
             Find<Grid>("BenchArea").Margin = new Thickness(rail, 0, rail, 0);
             Label("Count").Margin = narrow ? new Thickness(5, 0, 5, 0) : new Thickness(6, 0, 8, 0);
             ButtonOf("WishlistBtn").Padding = narrow ? new Thickness(5, 0, 5, 0) : new Thickness(7, 0, 7, 0);
@@ -877,6 +911,7 @@ namespace HexSwap
             double menuItemH = compact ? 26 : 28;
             Find<CheckBox>("AutoAccept").Height = menuItemH;
             Find<CheckBox>("AutoReturn").Height = menuItemH;
+            Find<CheckBox>("AutoExit").Height = menuItemH;
             Find<CheckBox>("CheckUpdates").Height = menuItemH;
             ButtonOf("CheckUpdateBtn").Height = menuItemH;
             ButtonOf("Help").Height = menuItemH;
@@ -958,18 +993,18 @@ namespace HexSwap
         {
             var btn = ButtonOf("AutoStatusBtn");
             var text = Label("AutoStatusText");
-            bool accept = options.AutoAccept;
-            bool ret = options.AutoReturn;
-            if (!accept && !ret)
+            var items = new List<string>(3);
+            if (options.AutoAccept) items.Add("自动接受");
+            if (options.AutoReturn) items.Add("自动回房");
+            if (options.AutoExit) items.Add("随游戏退出");
+            if (items.Count == 0)
             {
                 btn.Visibility = Visibility.Collapsed;
                 text.Text = "";
                 AutomationProperties.SetName(btn, "自动化设置");
                 return;
             }
-            string summary = accept && ret
-                ? "已开：自动接受 · 自动回房"
-                : accept ? "已开：自动接受" : "已开：自动回房";
+            string summary = "已开：" + String.Join(" · ", items);
             bool changed = text.Text != summary;
             text.Text = summary;
             btn.Visibility = Visibility.Visible;
@@ -1323,6 +1358,7 @@ namespace HexSwap
             downloadCts = childCts;
 
             applyingUpdate = true;
+            engine.CancelAutoExitForUpdate();
             updateBannerVisible = true;
             updateBannerInfoOnly = false;
             updateBannerError = false;
@@ -1694,7 +1730,9 @@ namespace HexSwap
                 LaunchProblem("尚未检测到游戏","请在 WeGame 中检查登录或更新状态");
             }
             bool starting = requestingLaunch || launchDeadline != 0;
-            ButtonOf("Launch").Visibility = engine.Error == -1 && LaunchGame != null && !starting
+            bool autoExiting = engine.Error != 0 && engine.AutoExitState == AutoExitStatus.CountingDown;
+            bool waitingGameExit = engine.Error != 0 && engine.AutoExitState == AutoExitStatus.WaitingForGameExit;
+            ButtonOf("Launch").Visibility = engine.Error == -1 && LaunchGame != null && !starting && !autoExiting && !waitingGameExit
                 ? Visibility.Visible : Visibility.Collapsed;
             ButtonOf("CancelReturn").Visibility = Visibility.Collapsed;
             var createBtn = ButtonOf("CreateLobby");
@@ -1709,29 +1747,50 @@ namespace HexSwap
             reason.Foreground = (hasProblem || returnFailed) ? Danger : window.Foreground;
             if (engine.Error != 0)
             {
-                phase=engine.Error==-5 ? "正在连接" : "等待连接";
-                Label("Phase").Text="等待客户端";
-                switch(engine.Error)
+                if (autoExiting)
                 {
-                    case -5: Empty("正在连接客户端",""); break;
-                    case -1:
-                        if (starting)
-                        {
-                            phase="正在启动";
-                            Empty("正在启动英雄联盟…","如需登录、验证或更新，请在 WeGame 中完成");
-                        }
-                        else if (hasProblem)
-                        {
-                            bool changed = reason.Text != launchProblem;
-                            Empty(launchProblem,launchRecovery);
-                            if (changed) RaiseLiveRegion(reason);
-                        }
-                        else Empty("等待英雄联盟启动","通过 WeGame 启动，登录后自动连接");
-                        break;
-                    case -2: Empty("检测到多个客户端","请只保留一个客户端，工具将自动重连"); break;
-                    case -3: Empty("无法读取客户端连接信息","请用相同权限运行游戏和本工具。\n若游戏以管理员身份运行，请同样启动本工具。"); break;
-                    case -4: Empty("当前客户端未提供连接信息","请确认已登录游戏，工具将自动重试"); break;
-                    default: Empty("暂时无法连接","请确认游戏已启动，工具将自动重试"); break;
+                    int secs = engine.AutoExitSeconds;
+                    phase = "即将自动退出";
+                    Label("Phase").Text = "游戏已退出";
+                    string nextReason = secs > 0
+                        ? "游戏已退出，将于 " + secs + " 秒后自动退出"
+                        : "游戏已退出，正在自动退出…";
+                    bool changed = reason.Text != nextReason;
+                    Empty(nextReason, "可在右上角设置中关闭「随游戏自动退出」取消");
+                    if (changed) RaiseLiveRegion(reason);
+                }
+                else if (waitingGameExit && (engine.Error == -1 || engine.Error == -6))
+                {
+                    phase = "等待游戏退出";
+                    Label("Phase").Text = "检测到游戏运行中";
+                    Empty("英雄联盟仍在运行", "客户端重连或对局全部退出后将自动处理，可在设置中调整");
+                }
+                else
+                {
+                    phase=engine.Error==-5 ? "正在连接" : "等待连接";
+                    Label("Phase").Text="等待客户端";
+                    switch(engine.Error)
+                    {
+                        case -5: Empty("正在连接客户端",""); break;
+                        case -1:
+                            if (starting)
+                            {
+                                phase="正在启动";
+                                Empty("正在启动英雄联盟…","如需登录、验证或更新，请在 WeGame 中完成");
+                            }
+                            else if (hasProblem)
+                            {
+                                bool changed = reason.Text != launchProblem;
+                                Empty(launchProblem,launchRecovery);
+                                if (changed) RaiseLiveRegion(reason);
+                            }
+                            else Empty("等待英雄联盟启动","通过 WeGame 启动，登录后自动连接");
+                            break;
+                        case -2: Empty("检测到多个客户端","请只保留一个客户端，工具将自动重连"); break;
+                        case -3: Empty("无法读取客户端连接信息","请用相同权限运行游戏和本工具。\n若游戏以管理员身份运行，请同样启动本工具。"); break;
+                        case -4: Empty("当前客户端未提供连接信息","请确认已登录游戏，工具将自动重试"); break;
+                        default: Empty("暂时无法连接","请确认游戏已启动，工具将自动重试"); break;
+                    }
                 }
             }
             else
@@ -1855,8 +1914,10 @@ namespace HexSwap
         void Render()
         {
             bool pollingFallback = engine.Error == 0 && engine.PollingFallback;
+            bool autoExiting = engine.Error != 0 && engine.AutoExitState == AutoExitStatus.CountingDown;
             var color = engine.Error == 0 && !pollingFallback ? Mint : Gold;
             var status = pollingFallback ? "轮询降级中"
+                : autoExiting ? "即将退出"
                 : demo ? "演示模式"
                 : engine.Error == 0 ? "已连接"
                 : engine.Error == -5 ? "连接中"
@@ -1867,7 +1928,9 @@ namespace HexSwap
             conn.Foreground = color;
             conn.ToolTip = pollingFallback
                 ? "事件推送暂时中断，当前降级为定时轮询（选人阶段每 2 秒自动重连）"
-                : null;
+                : autoExiting
+                    ? "游戏已退出，将于 " + Math.Max(1, engine.AutoExitSeconds) + " 秒后自动退出（可在设置中关闭取消）"
+                    : null;
             if (connChanged) RaiseLiveRegion(conn);
             Find<Ellipse>("Light").Fill = color;
             if (!demo && engine.Error != -5)
@@ -2028,8 +2091,9 @@ namespace HexSwap
                 swapWaitTenths=tenths;
                 UpdateBenchTip();
             }
-            bool running=engine.ReturnSeconds>0 || wait>0;
+            bool running=engine.ReturnSeconds>0 || engine.AutoExitSeconds>0 || wait>0;
             if (timerOnly && engine.ReturnState==ReturnStatus.Waiting) DescribeReturn();
+            if (timerOnly && engine.AutoExitState==AutoExitStatus.CountingDown) Describe();
             foreach (var update in refreshButtons.Values) running |= update(timerOnly);
             var interval=TimeSpan.FromMilliseconds(wait>0 ? Math.Min(100,wait) : 250);
             if (countdown.Interval!=interval) countdown.Interval=interval;

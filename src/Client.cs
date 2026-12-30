@@ -475,6 +475,30 @@ namespace HexSwap
             return false;
         }
 
+        internal static bool IsLeagueProcessRunning()
+        {
+            int session;
+            using (var current = Process.GetCurrentProcess()) session = current.SessionId;
+            foreach (var name in new[] { "LeagueClientUx", "League of Legends" })
+            {
+                var processes = Process.GetProcessesByName(name);
+                try
+                {
+                    foreach (var process in processes)
+                    {
+                        try { if (process.SessionId == session) return true; }
+                        catch (InvalidOperationException) { }
+                        catch (System.ComponentModel.Win32Exception) { }
+                    }
+                }
+                finally
+                {
+                    foreach (var process in processes) process.Dispose();
+                }
+            }
+            return false;
+        }
+
         public static IClient Connect()
         {
             int session;
