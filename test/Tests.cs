@@ -2850,6 +2850,14 @@ class Tests : Demo
         var exitBtn = doc.SelectSingleNode("//*[@*[local-name()='Name']='Exit']");
         Assert(exitBtn != null && exitBtn.Attributes["Style"] != null && exitBtn.Attributes["Style"].Value.Contains("TitleBarCloseAction"),
             "Title bar Exit button uses TitleBarCloseAction");
+
+        // Delay capsule & preset buttons use SecondaryPill (focus-visible gated)
+        foreach (string name in new[] { "DelayBtn", "DelayPreset0", "DelayPresetFast", "DelayPresetDefault" })
+        {
+            var btn = doc.SelectSingleNode("//*[@*[local-name()='Name']='" + name + "']");
+            Assert(btn != null && btn.Attributes["Style"] != null && btn.Attributes["Style"].Value.Contains("SecondaryPill"),
+                "Delay control " + name + " uses focus-visible gated SecondaryPill style");
+        }
     }
 
     static async Task TestAutoExitOptionsAndBehavior()

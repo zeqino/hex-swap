@@ -25,8 +25,8 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("海克斯秒换")]
 [assembly: AssemblyProduct("HexSwap")]
-[assembly: AssemblyVersion("1.9.1.0")]
-[assembly: AssemblyFileVersion("1.9.1.0")]
+[assembly: AssemblyVersion("1.9.2.0")]
+[assembly: AssemblyFileVersion("1.9.2.0")]
 
 namespace HexSwap
 {
@@ -39,6 +39,8 @@ namespace HexSwap
         static readonly Brush DefaultPillBorder = Freeze(new SolidColorBrush(Color.FromRgb(0x3B, 0x51, 0x64)));
         static readonly Brush CooldownBg = Freeze(new SolidColorBrush(Color.FromArgb(0xE0, 0x10, 0x18, 0x21)));
         static readonly Brush FallbackHeroBg = Freeze(new SolidColorBrush(Color.FromRgb(0x2F, 0x4F, 0x4F)));
+        static readonly Brush DelayOffDotBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x55, 0x6B, 0x7F)));
+        static readonly Brush PresetActiveBgBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x19, 0x36, 0x3B)));
 
         static Brush Freeze(SolidColorBrush brush)
         {
@@ -104,6 +106,7 @@ namespace HexSwap
         bool lastPollingFallback;
         int previousHero = -1;
         double pendingHistoryShift;
+        bool syncingDelayUi;
         Brush Mint { get { return (Brush)window.Resources["Mint"]; } }
         Brush Dim { get { return (Brush)window.Resources["Dim"]; } }
         Brush Gold { get { return (Brush)window.Resources["Gold"]; } }
@@ -112,6 +115,8 @@ namespace HexSwap
         Brush ActionInk { get { return (Brush)window.Resources["ActionInk"]; } }
         Brush RingIdle { get { return (Brush)window.Resources["RingIdle"]; } }
         Brush Ink { get { return (Brush)window.Resources["Ink"]; } }
+        Brush PillBg { get { return (Brush)window.Resources["PillBg"]; } }
+        Brush PillHover { get { return (Brush)window.Resources["PillHover"]; } }
         T Find<T>(string key) where T:class { return (T)window.FindName(key); }
         TextBlock Label(string key) { return Find<TextBlock>(key); }
         Button ButtonOf(string key) { return Find<Button>(key); }
@@ -372,6 +377,7 @@ namespace HexSwap
                 if (e.ButtonState == MouseButtonState.Pressed && Mouse.LeftButton == MouseButtonState.Pressed)
                 {
                     SetMoreMenuOpen(false);
+                    SetDelayPopoverOpen(false);
                     positionSaveTimer.Stop();
                     try { window.DragMove(); }
                     catch (InvalidOperationException) { }
@@ -385,6 +391,7 @@ namespace HexSwap
             ButtonOf("Launch").Click += async delegate { await StartLeague(); };
             ButtonOf("Minimize").Click += delegate {
                 SetMoreMenuOpen(false);
+                SetDelayPopoverOpen(false);
                 if (!FocusCue.GetShowFocusVisual(window))
                     FocusCue.ClearControlFocus(window);
                 window.WindowState = WindowState.Minimized;
@@ -392,6 +399,11 @@ namespace HexSwap
             ButtonOf("MoreBtn").Click += delegate { SetMoreMenuOpen(!IsMoreMenuOpen); };
             ButtonOf("AutoStatusBtn").Click += delegate { SetMoreMenuOpen(true); };
             Find<Border>("MoreMenuBackdrop").MouseLeftButtonDown += delegate { SetMoreMenuOpen(false); };
+            ButtonOf("DelayBtn").Click += delegate { SetDelayPopoverOpen(!IsDelayPopoverOpen); };
+            Find<Border>("DelayBackdrop").MouseLeftButtonDown += delegate { SetDelayPopoverOpen(false); };
+            ButtonOf("DelayPreset0").Click += delegate { ApplyDelayPreset(false, options.DelayMinMs, options.DelayMaxMs); };
+            ButtonOf("DelayPresetFast").Click += delegate { ApplyDelayPreset(true, 20, 60); };
+            ButtonOf("DelayPresetDefault").Click += delegate { ApplyDelayPreset(true, Options.DefaultDelayMinMs, Options.DefaultDelayMaxMs); };
             ButtonOf("CancelReturn").Click += delegate { Find<CheckBox>("AutoReturn").IsChecked = false; };
             ButtonOf("UpdateBadgeBtn").Click += delegate { ToggleUpdateBannerFromBadge(); };
             var pin = Find<ToggleButton>("Pin");
@@ -404,7 +416,7 @@ namespace HexSwap
             };
             pin.Checked += onPin;
             pin.Unchecked += onPin;
-            ButtonOf("Help").Click += delegate { SetMoreMenuOpen(false); OpenHelpWindow(); };
+            ButtonOf("Help").Click += delegate { SetMoreMenuOpen(false); SetDelayPopoverOpen(false); OpenHelpWindow(); };
             var checkUpdates = Find<CheckBox>("CheckUpdates");
             checkUpdates.IsChecked = options.CheckUpdates;
             RoutedEventHandler onCheckUpdatesToggle = delegate {
@@ -423,7 +435,7 @@ namespace HexSwap
             ButtonOf("IgnoreUpdateBtn").Click += delegate { DismissOrIgnoreUpdate(); };
             ButtonOf("CancelUpdateBtn").Click += delegate { CancelUpdateDownload(); };
             ButtonOf("CloseUpdateBtn").Click += delegate { CollapseOrCloseUpdateBanner(); };
-            ButtonOf("WishlistBtn").Click += delegate { SetMoreMenuOpen(false); OpenWishlistWindow(); };
+            ButtonOf("WishlistBtn").Click += delegate { SetMoreMenuOpen(false); SetDelayPopoverOpen(false); OpenWishlistWindow(); };
             ButtonOf("ResumeWishlist").Click += delegate { engine.ResumeWishlistForMatch(); };
             UpdatePin();
             ButtonOf("CreateLobby").Click += async delegate { await engine.CreateMayhemLobby(); };
@@ -463,6 +475,7 @@ namespace HexSwap
             var delaySwap = Find<CheckBox>("DelaySwap");
             delaySwap.IsChecked = options.DelaySwap;
             RoutedEventHandler onDelayToggle = delegate {
+                if (syncingDelayUi) return;
                 bool on = delaySwap.IsChecked == true;
                 options.DelaySwap = on;
                 if (!on) engine.CancelReservation();
@@ -485,8 +498,20 @@ namespace HexSwap
                     if (e.Key == Key.Enter) { CommitDelayRange(); Keyboard.ClearFocus(); e.Handled = true; return; }
                     if (e.Key == Key.Escape)
                     {
-                        RevertDelayInputs();
-                        Keyboard.ClearFocus();
+                        if (HasUncommittedDelayEdit())
+                        {
+                            RevertDelayInputs();
+                            if (IsDelayPopoverOpen) Find<CheckBox>("DelaySwap").Focus();
+                            else Keyboard.ClearFocus();
+                        }
+                        else if (IsDelayPopoverOpen)
+                        {
+                            SetDelayPopoverOpen(false);
+                        }
+                        else
+                        {
+                            Keyboard.ClearFocus();
+                        }
                         e.Handled = true;
                     }
                 };
@@ -525,6 +550,7 @@ namespace HexSwap
             var layer = Find<Grid>("MoreMenuLayer");
             bool wasOpen = layer.Visibility == Visibility.Visible;
             if (wasOpen == open) return;
+            if (open) SetDelayPopoverOpen(false);
             layer.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
             if (open)
             {
@@ -535,6 +561,41 @@ namespace HexSwap
             {
                 ButtonOf("MoreBtn").Focus();
             }
+        }
+
+        internal bool IsDelayPopoverOpen
+        {
+            get { return Find<Grid>("DelayPopoverLayer").Visibility == Visibility.Visible; }
+        }
+
+        internal void SetDelayPopoverOpen(bool open, bool commitInputs = true)
+        {
+            var layer = Find<Grid>("DelayPopoverLayer");
+            bool wasOpen = layer.Visibility == Visibility.Visible;
+            if (wasOpen == open) return;
+            if (open)
+            {
+                SetMoreMenuOpen(false);
+                layer.Visibility = Visibility.Visible;
+                UpdateDelayControls();
+                Find<CheckBox>("DelaySwap").Focus();
+            }
+            else
+            {
+                if (commitInputs) CommitDelayRange();
+                bool hadFocus = layer.IsKeyboardFocusWithin;
+                layer.Visibility = Visibility.Collapsed;
+                UpdateDelayControls();
+                if (hadFocus) ButtonOf("DelayBtn").Focus();
+            }
+        }
+
+        bool HasUncommittedDelayEdit()
+        {
+            var minBox = Find<TextBox>("DelayMin");
+            var maxBox = Find<TextBox>("DelayMax");
+            return (minBox.Text ?? "").Trim() != options.DelayMinMs.ToString() ||
+                   (maxBox.Text ?? "").Trim() != options.DelayMaxMs.ToString();
         }
 
         void RevertDelayInputs()
@@ -548,6 +609,7 @@ namespace HexSwap
             if (e.Key == Key.F1)
             {
                 SetMoreMenuOpen(false);
+                SetDelayPopoverOpen(false);
                 OpenHelpWindow();
                 e.Handled = true;
                 return;
@@ -555,6 +617,7 @@ namespace HexSwap
             if (e.Key == Key.W && Keyboard.Modifiers == ModifierKeys.Control)
             {
                 SetMoreMenuOpen(false);
+                SetDelayPopoverOpen(false);
                 OpenWishlistWindow();
                 e.Handled = true;
                 return;
@@ -567,9 +630,25 @@ namespace HexSwap
                     e.Handled = true;
                     return;
                 }
-                var minBox = Find<TextBox>("DelayMin");
-                var maxBox = Find<TextBox>("DelayMax");
-                if (minBox.IsKeyboardFocused || maxBox.IsKeyboardFocused)
+                if (IsDelayPopoverOpen)
+                {
+                    var minBox = Find<TextBox>("DelayMin");
+                    var maxBox = Find<TextBox>("DelayMax");
+                    if ((minBox.IsKeyboardFocused || maxBox.IsKeyboardFocused) && HasUncommittedDelayEdit())
+                    {
+                        RevertDelayInputs();
+                        Find<CheckBox>("DelaySwap").Focus();
+                    }
+                    else
+                    {
+                        SetDelayPopoverOpen(false);
+                    }
+                    e.Handled = true;
+                    return;
+                }
+                var minInput = Find<TextBox>("DelayMin");
+                var maxInput = Find<TextBox>("DelayMax");
+                if (minInput.IsKeyboardFocused || maxInput.IsKeyboardFocused)
                 {
                     RevertDelayInputs();
                     Keyboard.ClearFocus();
@@ -908,10 +987,16 @@ namespace HexSwap
             Find<Grid>("BenchArea").Margin = new Thickness(rail, 0, rail, 0);
             Label("Count").Margin = narrow ? new Thickness(5, 0, 5, 0) : new Thickness(6, 0, 8, 0);
             ButtonOf("WishlistBtn").Padding = narrow ? new Thickness(5, 0, 5, 0) : new Thickness(7, 0, 7, 0);
-            Find<CheckBox>("DelaySwap").Width = narrow ? 88 : 94;
-            Find<StackPanel>("DelayRange").Margin = new Thickness(narrow ? 5 : 8, 0, 0, 0);
-            Find<TextBox>("DelayMin").Width = narrow ? 38 : 42;
-            Find<TextBox>("DelayMax").Width = narrow ? 38 : 42;
+            ButtonOf("DelayBtn").Padding = narrow ? new Thickness(6, 0, 6, 0) : new Thickness(8, 0, 8, 0);
+
+            var delayPopover = Find<Border>("DelayPopover");
+            double delayTop = (compact ? 40 : 46) + (compact ? 84 : 100) + 32;
+            double delayBottom = compact ? 8 : 10;
+            delayPopover.Width = narrow ? 276 : 278;
+            delayPopover.Padding = compact ? new Thickness(11, 9, 11, 9) : new Thickness(12, 10, 12, 10);
+            delayPopover.Margin = new Thickness(0, delayTop, rail, delayBottom);
+            delayPopover.MaxHeight = Math.Max(140, height - delayTop - delayBottom - 2);
+
             Find<Border>("HistoryFrame").Padding = new Thickness(rail, 0, narrow ? 10 : 16, 8);
             Find<Border>("UpdateBanner").Margin = narrow || compact
                 ? new Thickness(8, 0, 8, 0)
@@ -951,6 +1036,8 @@ namespace HexSwap
 
         internal WishlistWindow OpenWishlistWindow()
         {
+            SetMoreMenuOpen(false);
+            SetDelayPopoverOpen(false);
             if (wishlistWindow != null)
             {
                 if (wishlistWindow.WindowState == WindowState.Minimized)
@@ -982,6 +1069,8 @@ namespace HexSwap
 
         internal HelpWindow OpenHelpWindow()
         {
+            SetMoreMenuOpen(false);
+            SetDelayPopoverOpen(false);
             if (helpWindow != null)
             {
                 if (helpWindow.WindowState == WindowState.Minimized)
@@ -1048,11 +1137,106 @@ namespace HexSwap
             if (wishlistWindow != null) wishlistWindow.SyncExternalState();
         }
 
+        void ApplyDelayPreset(bool enableDelay, int minMs, int maxMs)
+        {
+            bool modeChanged = options.DelaySwap != enableDelay;
+            if (!enableDelay)
+            {
+                options.DelaySwap = false;
+                syncingDelayUi = true;
+                try { Find<CheckBox>("DelaySwap").IsChecked = false; }
+                finally { syncingDelayUi = false; }
+                engine.CancelReservation();
+                UpdateDelayControls();
+                if (modeChanged)
+                {
+                    Log("已切换为立即换人", false);
+                    Save();
+                    Render();
+                }
+                return;
+            }
+            int oldMin = options.DelayMinMs, oldMax = options.DelayMaxMs;
+            options.DelaySwap = true;
+            options.DelayMinMs = minMs;
+            options.DelayMaxMs = maxMs;
+            options.Normalize();
+            syncingDelayUi = true;
+            try
+            {
+                Find<CheckBox>("DelaySwap").IsChecked = true;
+                Find<TextBox>("DelayMin").Text = options.DelayMinMs.ToString();
+                Find<TextBox>("DelayMax").Text = options.DelayMaxMs.ToString();
+            }
+            finally { syncingDelayUi = false; }
+            UpdateDelayControls();
+            bool rangeChanged = options.DelayMinMs != oldMin || options.DelayMaxMs != oldMax;
+            if (modeChanged || rangeChanged)
+            {
+                Log(modeChanged
+                    ? "已切换为延迟换人 · 附加延迟 " + DelayRangeText()
+                    : (engine.Reserved != 0 ? "下次预约生效 · 附加延迟 " + DelayRangeText()
+                        : "已设置附加延迟为 " + DelayRangeText()), false);
+                Save();
+                Render();
+            }
+        }
+
+        string DelayCapsuleText()
+        {
+            if (!options.DelaySwap) return "即时换人";
+            return options.DelayMinMs == options.DelayMaxMs
+                ? "延迟 " + options.DelayMinMs + "ms"
+                : "延迟 " + options.DelayMinMs + "\u2013" + options.DelayMaxMs + "ms";
+        }
+
+        void StyleDelayPreset(Button btn, bool active)
+        {
+            btn.Background = active ? PresetActiveBgBrush : PillBg;
+            btn.BorderBrush = active ? MintPillBorder : DefaultPillBorder;
+            btn.Foreground = active ? Mint : Ink;
+            btn.FontWeight = active ? FontWeights.Bold : FontWeights.Normal;
+        }
+
         void UpdateDelayControls()
         {
+            bool delayOn = options.DelaySwap;
+            bool expanded = IsDelayPopoverOpen;
+
             var range = Find<StackPanel>("DelayRange");
-            range.IsEnabled = options.DelaySwap;
-            range.Opacity = options.DelaySwap ? 1 : .45;
+            range.IsEnabled = delayOn;
+            range.Opacity = delayOn ? 1 : .45;
+            Label("DelayRangeLabel").Opacity = delayOn ? 1 : .45;
+
+            var btn = ButtonOf("DelayBtn");
+            var dot = Find<Ellipse>("DelayBtnDot");
+            var text = Label("DelayBtnText");
+            string caption = DelayCapsuleText();
+            text.Text = caption;
+            dot.Fill = delayOn ? Mint : DelayOffDotBrush;
+            Find<RotateTransform>("DelayBtnChevronAngle").Angle = expanded ? 180 : 0;
+
+            if (expanded)
+            {
+                btn.Background = PillHover;
+                btn.BorderBrush = MintPillBorder;
+                btn.Foreground = Mint;
+            }
+            else
+            {
+                btn.Background = PillBg;
+                btn.BorderBrush = DefaultPillBorder;
+                btn.Foreground = delayOn ? Ink : Dim;
+            }
+
+            AutomationProperties.SetName(btn, "延迟换人设置，" + caption);
+            btn.ToolTip = delayOn
+                ? "当前：延迟换人（预约冷却后附加 " + DelayRangeText() + "）\n点击调整延迟开关、范围或快捷预设"
+                : "当前：即时换人（点击候补头像立即请求换人）\n点击调整延迟开关、范围或快捷预设";
+
+            StyleDelayPreset(ButtonOf("DelayPreset0"), !delayOn);
+            StyleDelayPreset(ButtonOf("DelayPresetFast"), delayOn && options.DelayMinMs == 20 && options.DelayMaxMs == 60);
+            StyleDelayPreset(ButtonOf("DelayPresetDefault"), delayOn && options.DelayMinMs == Options.DefaultDelayMinMs && options.DelayMaxMs == Options.DefaultDelayMaxMs);
         }
 
         void CommitDelayRange()
@@ -1068,6 +1252,7 @@ namespace HexSwap
             options.Normalize();
             minBox.Text = options.DelayMinMs.ToString();
             maxBox.Text = options.DelayMaxMs.ToString();
+            UpdateDelayControls();
             if (options.DelayMinMs != oldMin || options.DelayMaxMs != oldMax)
             {
                 Log(engine.Reserved != 0 ? "下次预约生效 · 附加延迟 " + DelayRangeText()

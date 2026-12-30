@@ -23,6 +23,8 @@
   <SolidColorBrush x:Key="OuterEdge" Color="#304252"/>
   <SolidColorBrush x:Key="PillBg" Color="#182735"/>
   <SolidColorBrush x:Key="PillHover" Color="#233748"/>
+  <SolidColorBrush x:Key="DelayOffDot" Color="#556B7F"/>
+  <SolidColorBrush x:Key="PresetActiveBg" Color="#19363B"/>
   <SolidColorBrush x:Key="LogFocusBg" Color="#1E3040"/>
   <SolidColorBrush x:Key="RingIdle" Color="#6E879C"/>
   <SolidColorBrush x:Key="Ink" Color="#EDF5FB"/>
@@ -459,10 +461,14 @@
       <ControlTemplate.Triggers>
        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Frame" Property="BorderBrush" Value="{StaticResource Dim}"/></Trigger>
        <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Frame" Property="BorderBrush" Value="{StaticResource Mint}"/></Trigger>
+       <Trigger Property="IsEnabled" Value="False"><Setter Property="Cursor" Value="Arrow"/></Trigger>
       </ControlTemplate.Triggers>
      </ControlTemplate>
     </Setter.Value>
    </Setter>
+   <Style.Triggers>
+    <Trigger Property="IsEnabled" Value="False"><Setter Property="Cursor" Value="Arrow"/></Trigger>
+   </Style.Triggers>
   </Style>
  </Window.Resources>
  <Border BorderBrush="{StaticResource OuterEdge}" Background="{StaticResource Field}" BorderThickness="1">
@@ -562,16 +568,23 @@
        </StackPanel>
       </Button>
      </StackPanel>
-     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
-      <CheckBox x:Name="DelaySwap" Content="延迟换人" FontSize="12" Width="94" Height="24" VerticalAlignment="Center"
-       AutomationProperties.Name="延迟换人" ToolTip="客户端确认初选阶段结束后，首批候补英雄统一冷却 3 秒。&#10;冷却结束后点击立即换人。提前预约才有附加延迟。"/>
-      <StackPanel x:Name="DelayRange" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
-       <TextBox x:Name="DelayMin" Text="120" AutomationProperties.Name="最小附加延迟（毫秒）" ToolTip="提前预约的最小附加延迟（0~1000 毫秒）"/>
-       <TextBlock Text="~" Margin="4,0" Foreground="{StaticResource Dim}" FontSize="12" VerticalAlignment="Center"/>
-       <TextBox x:Name="DelayMax" Text="200" AutomationProperties.Name="最大附加延迟（毫秒）" ToolTip="提前预约的最大附加延迟（0~1000 毫秒）"/>
-       <TextBlock Text="ms" Margin="4,0,0,0" Foreground="{StaticResource Dim}" FontSize="11" VerticalAlignment="Center"/>
+     <Button x:Name="DelayBtn" Style="{StaticResource SecondaryPill}" Height="24" Padding="8,0"
+      HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="12"
+      AutomationProperties.Name="延迟换人设置" ToolTip="调整延迟换人开关与附加延迟范围">
+      <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+       <Ellipse x:Name="DelayBtnDot" Width="6" Height="6" Fill="{StaticResource Mint}"
+        Margin="0,0,5,0" VerticalAlignment="Center"/>
+       <TextBlock x:Name="DelayBtnText" Text="延迟 120–200ms" VerticalAlignment="Center"
+        Typography.NumeralAlignment="Tabular"/>
+       <Path x:Name="DelayBtnChevron" Width="7" Height="4" Margin="5,1,0,0" Stretch="Uniform"
+        VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5"
+        Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType={x:Type Button}}}"
+        StrokeThickness="1.35" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+        Data="M0.5 0.5 L3.5 3.5 L6.5 0.5">
+        <Path.RenderTransform><RotateTransform x:Name="DelayBtnChevronAngle" Angle="0"/></Path.RenderTransform>
+       </Path>
       </StackPanel>
-     </StackPanel>
+     </Button>
      <Grid Grid.Row="1">
       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
       <TextBlock x:Name="Tip" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource Dim}"
@@ -616,7 +629,7 @@
      <Grid.RowDefinitions><RowDefinition Height="34"/><RowDefinition/></Grid.RowDefinitions>
      <Grid>
       <TextBlock Text="操作记录" FontSize="13" FontWeight="Bold" VerticalAlignment="Center"/>
-      <TextBlock x:Name="HistoryVersion" Text="v1.9.1" FontFamily="Consolas" FontSize="11"
+      <TextBlock x:Name="HistoryVersion" Text="v1.9.2" FontFamily="Consolas" FontSize="11"
        Foreground="{StaticResource Dim}" Opacity="0.7" HorizontalAlignment="Right" VerticalAlignment="Center"/>
      </Grid>
      <ScrollViewer x:Name="History" Grid.Row="1" VerticalScrollBarVisibility="Auto" Focusable="False" KeyboardNavigation.TabNavigation="Once">
@@ -680,6 +693,58 @@
      </Grid>
     </Grid>
    </Border>
+   <Grid x:Name="DelayPopoverLayer" Grid.RowSpan="4" Panel.ZIndex="28" Visibility="Collapsed">
+    <Border x:Name="DelayBackdrop" Background="#01000000"/>
+    <Border x:Name="DelayPopover" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,178,20,10"
+     Width="278" Background="{StaticResource SummaryBg}" BorderBrush="#3B5266" BorderThickness="1"
+     CornerRadius="7" Padding="12,10,12,10">
+     <Border.Effect>
+      <DropShadowEffect BlurRadius="16" ShadowDepth="4" Direction="270" Opacity="0.48" Color="#000000"/>
+     </Border.Effect>
+     <StackPanel x:Name="DelayPopoverStack">
+      <CheckBox x:Name="DelaySwap" Content="启用延迟换人" FontSize="12" Height="26"
+       AutomationProperties.Name="启用延迟换人"
+       ToolTip="客户端确认初选阶段结束后，首批候补英雄统一冷却 3 秒。&#10;冷却结束后点击立即换人。提前预约才有附加延迟。"/>
+      <Border Height="1" Background="{StaticResource Divider}" Margin="0,6,0,8"/>
+      <Grid x:Name="DelayRangeRow">
+       <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+       </Grid.ColumnDefinitions>
+       <TextBlock x:Name="DelayRangeLabel" Text="附加延迟" FontSize="12" Foreground="{StaticResource Dim}"
+        VerticalAlignment="Center"/>
+       <StackPanel x:Name="DelayRange" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+        <TextBox x:Name="DelayMin" Text="120" Width="46" AutomationProperties.Name="最小附加延迟（毫秒）"
+         ToolTip="提前预约的最小附加延迟（0~1000 毫秒）"/>
+        <TextBlock Text="~" Margin="5,0" Foreground="{StaticResource Dim}" FontSize="12" VerticalAlignment="Center"/>
+        <TextBox x:Name="DelayMax" Text="200" Width="46" AutomationProperties.Name="最大附加延迟（毫秒）"
+         ToolTip="提前预约的最大附加延迟（0~1000 毫秒）"/>
+        <TextBlock Text="ms" Margin="5,0,0,0" Foreground="{StaticResource Dim}" FontSize="11" VerticalAlignment="Center"/>
+       </StackPanel>
+      </Grid>
+      <Grid x:Name="DelayPresetsRow" Margin="0,9,0,0">
+       <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="6"/>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="6"/>
+        <ColumnDefinition Width="*"/>
+       </Grid.ColumnDefinitions>
+       <Button x:Name="DelayPreset0" Grid.Column="0" Content="0ms" Style="{StaticResource SecondaryPill}"
+        Height="24" FontSize="12" Typography.NumeralAlignment="Tabular"
+        AutomationProperties.Name="预设：0ms 即时换人" ToolTip="关闭延迟换人，点击候补头像立即请求换人"/>
+       <Button x:Name="DelayPresetFast" Grid.Column="2" Content="20–60" Style="{StaticResource SecondaryPill}"
+        Height="24" FontSize="12" Typography.NumeralAlignment="Tabular"
+        AutomationProperties.Name="预设：20至60毫秒" ToolTip="启用延迟换人并设为 20~60ms 附加延迟"/>
+       <Button x:Name="DelayPresetDefault" Grid.Column="4" Content="120–200" Style="{StaticResource SecondaryPill}"
+        Height="24" FontSize="12" Typography.NumeralAlignment="Tabular"
+        AutomationProperties.Name="预设：120至200毫秒（默认）" ToolTip="启用延迟换人并设为默认 120~200ms 附加延迟"/>
+      </Grid>
+      <TextBlock x:Name="DelayPopoverHint" Text="修改后从下次预约起生效，不会打断当前预约。"
+       FontSize="12" Foreground="{StaticResource Dim}" TextWrapping="Wrap" LineHeight="17" Margin="0,8,0,0"/>
+     </StackPanel>
+    </Border>
+   </Grid>
    <Grid x:Name="MoreMenuLayer" Grid.RowSpan="4" Panel.ZIndex="30" Visibility="Collapsed">
     <Border x:Name="MoreMenuBackdrop" Background="#01000000"/>
     <Border x:Name="MoreMenu" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,42,10,10"
@@ -727,7 +792,7 @@
        <Border x:Name="MenuDivider2" Height="1" Background="{StaticResource Divider}" Margin="4,5"/>
        <Grid x:Name="MenuFooterRow" Margin="8,2,8,2">
         <TextBlock Text="海克斯秒换" FontSize="12" Foreground="{StaticResource Dim}" VerticalAlignment="Center"/>
-        <TextBlock x:Name="MenuVersion" Text="v1.9.1" FontFamily="Consolas" FontSize="11"
+        <TextBlock x:Name="MenuVersion" Text="v1.9.2" FontFamily="Consolas" FontSize="11"
          Foreground="{StaticResource Dim}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
        </Grid>
       </StackPanel>
