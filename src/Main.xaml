@@ -368,18 +368,31 @@
    </Grid>
    <Border Grid.Row="1" Background="{StaticResource SummaryBg}" BorderBrush="{StaticResource Divider}" BorderThickness="0,1">
     <Grid x:Name="Summary" Margin="20,0">
-     <Grid.ColumnDefinitions><ColumnDefinition Width="78"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-     <Grid Height="64" Width="64" HorizontalAlignment="Left">
+     <Grid.ColumnDefinitions><ColumnDefinition Width="78"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+     <Grid Height="64" Width="64" HorizontalAlignment="Left" VerticalAlignment="Center">
       <Ellipse x:Name="Ring" Stroke="{StaticResource RingIdle}" StrokeThickness="1.5"/>
       <Ellipse x:Name="Portrait" Margin="4"/>
       <Path x:Name="Placeholder" Stroke="#93AFC3" StrokeThickness="1.6" HorizontalAlignment="Center" VerticalAlignment="Center"
        Data="M5 20V10A9 9 0 0 1 23 10V20L17 25V16L21 12H7L11 16V25Z M14 1V8"/>
      </Grid>
-     <StackPanel x:Name="SummaryInfo" Grid.Column="1" VerticalAlignment="Center" Margin="0,0,14,0">
-      <TextBlock x:Name="Current" FontSize="20" FontWeight="Bold" Text="等待选人" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="48"/>
-      <TextBlock x:Name="Phase" Margin="0,2,0,0" Text="等待客户端" Foreground="{StaticResource Dim}" FontSize="12" TextTrimming="CharacterEllipsis"/>
-      <Button x:Name="AutoStatusBtn" Style="{StaticResource QuietStatusAction}" Visibility="Collapsed"
-       Margin="-6,0,0,-2" ToolTip="当前已开启的自动化项，点击打开设置进行调整" AutomationProperties.Name="自动化设置">
+     <Grid x:Name="SummaryRight" Grid.Column="1" VerticalAlignment="Center">
+      <Grid.RowDefinitions>
+       <RowDefinition Height="Auto"/>
+       <RowDefinition Height="Auto"/>
+      </Grid.RowDefinitions>
+      <Grid>
+       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+       <StackPanel x:Name="SummaryInfo" VerticalAlignment="Center" Margin="0,0,14,0">
+        <TextBlock x:Name="Current" FontSize="20" FontWeight="Bold" Text="等待选人" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="48"/>
+        <TextBlock x:Name="Phase" Margin="0,2,0,0" Text="等待客户端" Foreground="{StaticResource Dim}" FontSize="12" TextTrimming="CharacterEllipsis"/>
+       </StackPanel>
+       <Button x:Name="CreateLobby" Grid.Column="1" Content="创建海克斯房" Style="{StaticResource PrimaryAction}"
+        Height="34" MinWidth="118" Padding="16,0" FontSize="13" FontWeight="Bold"
+        VerticalAlignment="Center" HorizontalAlignment="Right" ToolTipService.ShowOnDisabled="True"
+        ToolTip="客户端已连接且空闲时可创建海克斯大乱斗房间，进房后请手动开始匹配。"/>
+      </Grid>
+      <Button x:Name="AutoStatusBtn" Grid.Row="1" Style="{StaticResource QuietStatusAction}" Visibility="Collapsed"
+       Margin="-6,1,0,-2" ToolTip="当前已开启的自动化项，点击打开设置进行调整" AutomationProperties.Name="自动化设置">
        <Grid>
         <Grid.ColumnDefinitions>
          <ColumnDefinition Width="Auto"/>
@@ -390,11 +403,7 @@
          TextTrimming="CharacterEllipsis" AutomationProperties.LiveSetting="Polite"/>
        </Grid>
       </Button>
-     </StackPanel>
-     <Button x:Name="CreateLobby" Grid.Column="2" Content="创建海克斯房" Style="{StaticResource PrimaryAction}"
-      Height="34" MinWidth="118" Padding="16,0" FontSize="13" FontWeight="Bold"
-      VerticalAlignment="Center" HorizontalAlignment="Right" ToolTipService.ShowOnDisabled="True"
-      ToolTip="客户端已连接且空闲时可创建海克斯大乱斗房间，进房后请手动开始匹配。"/>
+     </Grid>
     </Grid>
    </Border>
    <Grid x:Name="BenchArea" Grid.Row="2" Margin="20,0">
@@ -470,7 +479,7 @@
      <Grid.RowDefinitions><RowDefinition Height="34"/><RowDefinition/></Grid.RowDefinitions>
      <Grid>
       <TextBlock Text="操作记录" FontSize="13" FontWeight="Bold" VerticalAlignment="Center"/>
-      <TextBlock x:Name="HistoryVersion" Text="v1.8.2" FontFamily="Consolas" FontSize="11"
+      <TextBlock x:Name="HistoryVersion" Text="v1.9.0" FontFamily="Consolas" FontSize="11"
        Foreground="{StaticResource Dim}" Opacity="0.7" HorizontalAlignment="Right" VerticalAlignment="Center"/>
      </Grid>
      <ScrollViewer x:Name="History" Grid.Row="1" VerticalScrollBarVisibility="Auto" Focusable="False" KeyboardNavigation.TabNavigation="Once">
@@ -554,6 +563,9 @@
        <CheckBox x:Name="AutoReturn" Content="自动返回房间" FontSize="12" Height="28" Margin="8,1"
         AutomationProperties.Name="自动返回房间"
         ToolTip="进入点赞页或战绩页 3 秒后尝试回房，可能跳过点赞，不会自动开始匹配。"/>
+       <CheckBox x:Name="AutoExit" Content="随游戏自动退出" FontSize="12" Height="28" Margin="8,1"
+        AutomationProperties.Name="随游戏自动退出"
+        ToolTip="检测到英雄联盟客户端与对局均退出后自动关闭本工具，未启动游戏前不会误关。"/>
        <Border x:Name="MenuDivider1" Height="1" Background="{StaticResource Divider}" Margin="4,5"/>
        <TextBlock x:Name="AppGroupLabel" Text="应用" FontSize="11" FontWeight="Bold"
         Foreground="{StaticResource Dim}" Opacity="0.82" Margin="8,1,8,2"/>
@@ -578,7 +590,7 @@
        <Border x:Name="MenuDivider2" Height="1" Background="{StaticResource Divider}" Margin="4,5"/>
        <Grid x:Name="MenuFooterRow" Margin="8,2,8,2">
         <TextBlock Text="海克斯秒换" FontSize="12" Foreground="{StaticResource Dim}" VerticalAlignment="Center"/>
-        <TextBlock x:Name="MenuVersion" Text="v1.8.2" FontFamily="Consolas" FontSize="11"
+        <TextBlock x:Name="MenuVersion" Text="v1.9.0" FontFamily="Consolas" FontSize="11"
          Foreground="{StaticResource Dim}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
        </Grid>
       </StackPanel>

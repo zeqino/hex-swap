@@ -19,6 +19,7 @@ namespace HexSwap
 
         public bool AutoAccept { get; set; }
         public bool AutoReturn { get; set; }
+        public bool AutoExit { get; set; }
         public bool Pinned { get; set; }
         public bool DelaySwap { get; set; }
         public int DelayMinMs { get; set; }
@@ -32,6 +33,7 @@ namespace HexSwap
         public Options()
         {
             AutoAccept = true;
+            AutoExit = false;
             Pinned = true;
             DelaySwap = true;
             DelayMinMs = DefaultDelayMinMs;
@@ -358,6 +360,7 @@ namespace HexSwap
     }
 
     internal enum ReturnStatus { Idle, Waiting, Sending, AwaitingResults, Requested, Failed }
+    internal enum AutoExitStatus { Idle, WaitingForGameExit, CountingDown, Triggered }
 
     // Reference-counted 1ms Windows multimedia timer resolution scope for reservation waits.
     // On Windows 10 2004+ / Windows 11, timeBeginPeriod(1) is process-local, so Task.Delay
@@ -460,11 +463,16 @@ namespace HexSwap
 
         readonly Func<long> defaultNowMs;
         readonly Func<int, CancellationToken, Task> defaultDelayAsync;
+        readonly Func<bool> defaultIsGameRunning;
 
         internal Func<long> NowMs;
         internal Func<int, CancellationToken, Task> DelayAsync;
         internal Func<int, int, int> NextRandom;
         internal Func<IDisposable> AcquireReservationTimer = HighResolutionTimerScope.Acquire;
+        internal Func<bool> IsGameRunning;
+        internal Func<bool> CanAutoExit = () => true;
+        internal int AutoExitGraceMs = 6000;
+        internal int AutoExitPollMs = 1000;
         internal int WsRetryMs = 15000;
         internal int ChampSelectWsRetryMs = 2000;
 
@@ -478,17 +486,25 @@ namespace HexSwap
         public IHeroAssets Assets { get { return client as IHeroAssets; } }
         bool stopped, runActive, stopCtsDisposed, accepted, sendingAccept, initialPicksComplete, hasSwapped;
         bool wishlistPausedForMatch, evaluatingWishlist, wishlistEvalQueued;
+        bool hasConnectedClient, wasConnected;
         int revision, selectRevision, swapSelectSeq, attempts, reservationSeq, nextBenchEntryId, changedCount;
         long retryAfterMs, lastSwapAtMs, lastWsFailureMs = long.MinValue;
-        CancellationTokenSource reservationCts, acceptCts, returnCts;
+        CancellationTokenSource reservationCts, acceptCts, returnCts, autoExitCts;
         long gameId;
         long? lastReturnGameId;
         long returnAtMs;
+        long autoExitAtMs;
         public ReturnStatus ReturnState { get; private set; }
         public int ReturnSeconds
         {
             get { return ReturnState == ReturnStatus.Waiting ? (int)Math.Max(0, (returnAtMs - NowMs() + 999) / 1000) : 0; }
         }
+        public AutoExitStatus AutoExitState { get; private set; }
+        public int AutoExitSeconds
+        {
+            get { return AutoExitState == AutoExitStatus.CountingDown ? (int)Math.Max(0, (autoExitAtMs - NowMs() + 999) / 1000) : 0; }
+        }
+        public Action AutoExitRequested = delegate {};
         public bool Accepted { get { return accepted; } }
         public bool Accepting { get { return acceptCts != null; } }
         public string PlayerResponse { get; private set; }
@@ -530,8 +546,10 @@ namespace HexSwap
             stopToken = stopCts.Token;
             defaultNowMs = () => clock.ElapsedMilliseconds;
             defaultDelayAsync = Task.Delay;
+            defaultIsGameRunning = LeagueClient.IsLeagueProcessRunning;
             NowMs = defaultNowMs;
             DelayAsync = defaultDelayAsync;
+            IsGameRunning = defaultIsGameRunning;
             NextRandom = (min, max) => { lock (random) { return random.Next(min, max + 1); } };
         }
 
@@ -759,6 +777,222 @@ namespace HexSwap
         {
             ReturnState = state;
             if (!stopped) StatusChanged();
+        }
+
+        void SetAutoExitState(AutoExitStatus state)
+        {
+            if (AutoExitState == state) return;
+            AutoExitState = state;
+            if (!stopped) StatusChanged();
+        }
+
+        void CancelAutoExit()
+        {
+            var cts = autoExitCts;
+            autoExitCts = null;
+            if (cts != null)
+            {
+                try { cts.Cancel(); } catch (Exception) { }
+            }
+            if (AutoExitState != AutoExitStatus.Idle)
+            {
+                AutoExitState = AutoExitStatus.Idle;
+                if (!stopped) StatusChanged();
+            }
+        }
+
+        internal void UpdateAutoExit()
+        {
+            if (!settings.AutoExit)
+            {
+                bool wasCounting = AutoExitState == AutoExitStatus.CountingDown;
+                CancelAutoExit();
+                if (wasCounting && !stopped)
+                    Log("已取消随游戏自动退出", false);
+            }
+        }
+
+        internal void CancelAutoExitForUpdate()
+        {
+            bool wasActive = autoExitCts != null ||
+                AutoExitState == AutoExitStatus.CountingDown ||
+                AutoExitState == AutoExitStatus.WaitingForGameExit;
+            bool wasCounting = AutoExitState == AutoExitStatus.CountingDown;
+            CancelAutoExit();
+            if (wasCounting && wasActive && !stopped)
+                Log("正在执行应用更新，已取消自动退出", false);
+        }
+
+        void OnClientConnected()
+        {
+            hasConnectedClient = true;
+            wasConnected = true;
+            bool wasCounting = AutoExitState == AutoExitStatus.CountingDown;
+            if (autoExitCts != null || AutoExitState != AutoExitStatus.Idle)
+            {
+                CancelAutoExit();
+                if (wasCounting && !stopped)
+                    Log("客户端已重新连接，已取消自动退出", false);
+            }
+        }
+
+        void OnClientDisconnected()
+        {
+            if (!wasConnected) return;
+            wasConnected = false;
+            if (stopped || !hasConnectedClient || !settings.AutoExit) return;
+            if (CanAutoExit != null && !CanAutoExit())
+            {
+                Log("正在执行应用更新，已取消自动退出", false);
+                return;
+            }
+            StartAutoExitWatch();
+        }
+
+        async Task<bool> CheckGameProcessRunningAsync()
+        {
+            if (Error == -2 || Error == -3 || Error == -4) return true;
+            var check = IsGameRunning;
+            if (check == null) return false;
+            try
+            {
+                if (ReferenceEquals(check, defaultIsGameRunning))
+                    return await Task.Run(check);
+                return check();
+            }
+            catch (Exception)
+            {
+                // Fail-safe: never false-exit if process discovery fails transiently.
+                return true;
+            }
+        }
+
+        void StartAutoExitWatch()
+        {
+            CancelAutoExit();
+            if (stopped) return;
+            var cts = CancellationTokenSource.CreateLinkedTokenSource(stopToken);
+            autoExitCts = cts;
+            var _ = RunAutoExitWatchAsync(cts);
+        }
+
+        async Task RunAutoExitWatchAsync(CancellationTokenSource cts)
+        {
+            var token = cts.Token;
+            try
+            {
+                while (!stopped && !token.IsCancellationRequested)
+                {
+                    if (!settings.AutoExit || wasConnected || (client != null && Error == 0))
+                        return;
+                    if (CanAutoExit != null && !CanAutoExit())
+                    {
+                        Log("正在执行应用更新，已取消自动退出", false);
+                        return;
+                    }
+
+                    bool running = await CheckGameProcessRunningAsync();
+                    if (stopped || token.IsCancellationRequested || !settings.AutoExit ||
+                        wasConnected || (client != null && Error == 0))
+                        return;
+                    if (CanAutoExit != null && !CanAutoExit())
+                    {
+                        Log("正在执行应用更新，已取消自动退出", false);
+                        return;
+                    }
+
+                    if (running)
+                    {
+                        if (AutoExitState == AutoExitStatus.CountingDown)
+                            Log("检测到英雄联盟仍在运行，已暂缓自动退出", false);
+                        SetAutoExitState(AutoExitStatus.WaitingForGameExit);
+                        int pollMs = Math.Max(50, AutoExitPollMs);
+                        await DelayAsync(pollMs, token);
+                        continue;
+                    }
+
+                    int graceMs = Math.Max(0, AutoExitGraceMs);
+                    long startNow = NowMs();
+                    autoExitAtMs = startNow + graceMs;
+                    if (AutoExitState != AutoExitStatus.CountingDown)
+                    {
+                        SetAutoExitState(AutoExitStatus.CountingDown);
+                        int secs = Math.Max(1, (graceMs + 999) / 1000);
+                        Log("游戏已退出，将于 " + secs + " 秒后自动退出（可在设置中关闭取消）", false);
+                    }
+
+                    long waitedMs = 0;
+                    bool abortedToProcessWait = false;
+                    while (!stopped && !token.IsCancellationRequested)
+                    {
+                        long elapsed = Math.Max(waitedMs, Math.Max(0, NowMs() - startNow));
+                        long remaining = graceMs - elapsed;
+                        if (remaining <= 0) break;
+                        int step = (int)Math.Min(remaining, Math.Max(50, AutoExitPollMs));
+                        await DelayAsync(step, token);
+                        waitedMs += step;
+
+                        if (stopped || token.IsCancellationRequested || !settings.AutoExit ||
+                            wasConnected || (client != null && Error == 0))
+                            return;
+                        if (CanAutoExit != null && !CanAutoExit())
+                        {
+                            Log("正在执行应用更新，已取消自动退出", false);
+                            return;
+                        }
+
+                        if (await CheckGameProcessRunningAsync())
+                        {
+                            abortedToProcessWait = true;
+                            break;
+                        }
+                    }
+
+                    if (stopped || token.IsCancellationRequested || !settings.AutoExit ||
+                        wasConnected || (client != null && Error == 0))
+                        return;
+                    if (CanAutoExit != null && !CanAutoExit())
+                    {
+                        Log("正在执行应用更新，已取消自动退出", false);
+                        return;
+                    }
+
+                    if (abortedToProcessWait || await CheckGameProcessRunningAsync())
+                    {
+                        Log("检测到英雄联盟仍在运行，已暂缓自动退出", false);
+                        SetAutoExitState(AutoExitStatus.WaitingForGameExit);
+                        int pollMs = Math.Max(50, AutoExitPollMs);
+                        await DelayAsync(pollMs, token);
+                        continue;
+                    }
+
+                    if (stopped || token.IsCancellationRequested || !settings.AutoExit ||
+                        wasConnected || (client != null && Error == 0))
+                        return;
+                    if (CanAutoExit != null && !CanAutoExit())
+                    {
+                        Log("正在执行应用更新，已取消自动退出", false);
+                        return;
+                    }
+
+                    SetAutoExitState(AutoExitStatus.Triggered);
+                    Log("游戏已退出，正在自动关闭应用", false);
+                    AutoExitRequested();
+                    return;
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception) { }
+            finally
+            {
+                if (autoExitCts == cts)
+                {
+                    autoExitCts = null;
+                    if (AutoExitState != AutoExitStatus.Triggered)
+                        SetAutoExitState(AutoExitStatus.Idle);
+                }
+                cts.Dispose();
+            }
         }
 
         internal async Task UpdateAutoReturn()
@@ -1079,6 +1313,7 @@ namespace HexSwap
             if (ev.Kind == EventKind.Flow)
             {
                 Error = 0;
+                OnClientConnected();
                 SetFlow(ev.Deleted ? null : ev.Flow);
 
                 if (Phase != "ChampSelect" || !Supported)
@@ -1137,6 +1372,7 @@ namespace HexSwap
                 if (Phase == "ChampSelect" && Supported)
                 {
                     Error = 0;
+                    OnClientConnected();
                     pendingSelect = null;
                     SetRoster(ev.Select);
                     int before = changedCount;
@@ -1193,6 +1429,7 @@ namespace HexSwap
                 SetRoster(null);
                 ResetReadyCheck();
                 SetPollingFallback(false);
+                OnClientDisconnected();
                 NotifyChanged();
                 return false;
             }
@@ -1238,6 +1475,7 @@ namespace HexSwap
                 }
                 if (stopped || serial != revision) return;
                 Error = 0;
+                OnClientConnected();
                 SetFlow(flow);
                 pendingSelect = null;
                 SetRoster(select);
@@ -1278,6 +1516,7 @@ namespace HexSwap
                 ResetReadyCheck();
                 if (client != null) { client.Dispose(); client = null; }
                 SetPollingFallback(false);
+                OnClientDisconnected();
                 NotifyChanged();
             }
         }
@@ -1902,6 +2141,7 @@ namespace HexSwap
             ClearReservation(null, false, false);
             CancelAcceptWait(true);
             CancelReturn();
+            CancelAutoExit();
             try { stopCts.Cancel(); } catch (Exception) { }
             if (disposeCts) stopCts.Dispose();
             if (client != null) client.Dispose();
