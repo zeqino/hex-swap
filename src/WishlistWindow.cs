@@ -157,6 +157,7 @@ namespace HexSwap
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+            FocusCue.Attach(this);
 
             searchDebounceTimer.Tick += delegate
             {
@@ -176,7 +177,7 @@ namespace HexSwap
             root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
             // Row 0: Title bar
-            titleBar = new Grid { Name = "WishlistTitleBar", Background = Brushes.Transparent, Margin = new Thickness(16, 0, 6, 0) };
+            titleBar = new Grid { Name = "WishlistTitleBar", Background = Brushes.Transparent, Margin = new Thickness(16, 0, 8, 0) };
             var titleLeft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             titleLeft.Children.Add(new Ellipse { Width = 7, Height = 7, Fill = goldBrush, Margin = new Thickness(0, 0, 8, 0) });
             titleLeft.Children.Add(new TextBlock { Text = "英雄心愿单", FontWeight = FontWeights.Bold, FontSize = 14, VerticalAlignment = VerticalAlignment.Center });
@@ -188,9 +189,11 @@ namespace HexSwap
             CloseButton = new Button
             {
                 Name = "WishlistClose",
-                Width = 36,
+                Style = (Style)Resources["TitleBarCloseAction"],
+                Width = 34,
                 Height = 32,
                 HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
                 ToolTip = "关闭（Esc）",
                 Content = new System.Windows.Shapes.Path
                 {
@@ -541,7 +544,9 @@ namespace HexSwap
             double rail = narrow ? 12.0 : 16.0;
 
             titleRow.Height = new GridLength(compact ? 38.0 : 42.0);
-            titleBar.Margin = new Thickness(rail, 0, narrow ? 4.0 : 6.0, 0);
+            titleBar.Margin = new Thickness(rail, 0, narrow ? 6.0 : 8.0, 0);
+            CloseButton.Width = narrow ? 32.0 : 34.0;
+            CloseButton.Height = compact ? 30.0 : 32.0;
             toggleSection.Padding = compact
                 ? new Thickness(rail, 6, rail, 7)
                 : new Thickness(rail, 8, rail, 10);

@@ -1638,7 +1638,7 @@ class WindowTests
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         var help = app.HelpPanel;
         Check(help != null && help.IsVisible && !app.IsMoreMenuOpen && help.Background == field &&
-            help.VersionBadge.Text == "v1.9.0" && help.BodyScroll != null);
+            help.VersionBadge.Text == "v1.9.1" && help.BodyScroll != null);
 
         // v1.8.2: HelpWindow also stays inside regular (466x528) and compact (390x378) owner heights
         var origMonitors = app.GetMonitors;
@@ -2004,6 +2004,333 @@ class WindowTests
         }
     }
 
+    static void RaiseMouseDown(UIElement target)
+    {
+        target.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left)
+        {
+            RoutedEvent = UIElement.PreviewMouseDownEvent
+        });
+    }
+
+    static void RaiseKeyDown(UIElement target, Key key)
+    {
+        var source = PresentationSource.FromVisual(target);
+        target.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, source, 0, key)
+        {
+            RoutedEvent = UIElement.PreviewKeyDownEvent
+        });
+    }
+
+    static Border TemplateBorder(Control control, string partName)
+    {
+        control.ApplyTemplate();
+        control.UpdateLayout();
+        return control.Template != null ? control.Template.FindName(partName, control) as Border : null;
+    }
+
+    static async Task TestFocusVisibleAndTitleBar()
+    {
+        // 1. Key classification unit coverage
+        Check(FocusCue.IsKeyboardNavigationKey(Key.Tab, ModifierKeys.None, false));
+        Check(FocusCue.IsKeyboardNavigationKey(Key.Tab, ModifierKeys.None, true));
+        Check(FocusCue.IsKeyboardNavigationKey(Key.Down, ModifierKeys.None, false));
+        Check(!FocusCue.IsKeyboardNavigationKey(Key.Down, ModifierKeys.None, true));
+        Check(FocusCue.IsKeyboardNavigationKey(Key.Space, ModifierKeys.None, false));
+        Check(FocusCue.IsKeyboardNavigationKey(Key.Enter, ModifierKeys.None, false));
+        Check(!FocusCue.IsKeyboardNavigationKey(Key.Enter, ModifierKeys.None, true));
+        Check(FocusCue.IsKeyboardNavigationKey(Key.F1, ModifierKeys.None, false));
+        Check(FocusCue.IsKeyboardNavigationKey(Key.W, ModifierKeys.Control, false));
+        Check(FocusCue.IsKeyboardNavigationKey(Key.F, ModifierKeys.Alt, false));
+        foreach (var ignoredKey in new[] {
+            Key.LeftShift, Key.RightShift, Key.LeftCtrl, Key.RightCtrl,
+            Key.LeftAlt, Key.RightAlt, Key.LWin, Key.RWin, Key.Escape, Key.None, Key.A })
+        {
+            Check(!FocusCue.IsKeyboardNavigationKey(ignoredKey, ModifierKeys.None, false));
+        }
+
+        var client = new Preview { Session = new Flow { phase = "None", gameData = new GameData() } };
+        var app = new App(true, client);
+        var w = app.window;
+        w.ShowActivated = true;
+        w.ShowInTaskbar = false;
+        w.WindowStartupLocation = WindowStartupLocation.Manual;
+        w.Left = -9000;
+        w.Top = -9000;
+        try
+        {
+            var loaded = new TaskCompletionSource<bool>();
+            w.Loaded += delegate { loaded.TrySetResult(true); };
+            w.Show();
+            await loaded.Task;
+            w.Activate();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            var mint = (Brush)w.Resources["Mint"];
+            var logFocusBg = (Brush)w.Resources["LogFocusBg"];
+            var titleBar = (Grid)w.FindName("TitleBar");
+            var moreBtn = (Button)w.FindName("MoreBtn");
+            var pinBtn = (ToggleButton)w.FindName("Pin");
+            var minBtn = (Button)w.FindName("Minimize");
+            var exitBtn = (Button)w.FindName("Exit");
+            var createBtn = (Button)w.FindName("CreateLobby");
+            var wishBtn = (Button)w.FindName("WishlistBtn");
+            var autoStatusBtn = (Button)w.FindName("AutoStatusBtn");
+            var delaySwap = (CheckBox)w.FindName("DelaySwap");
+            var delayMin = (TextBox)w.FindName("DelayMin");
+            var benchGrid = (UniformGrid)w.FindName("Bench");
+
+            // 2. Title bar icon button geometry (regular 466x528 & compact 390x378)
+            w.UpdateLayout();
+            foreach (ButtonBase tb in new ButtonBase[] { moreBtn, pinBtn, minBtn, exitBtn })
+            {
+                Check(tb.ActualWidth == 34 && tb.ActualHeight == 32);
+                var pill = TemplateBorder(tb, "B");
+                Check(pill != null && pill.ActualWidth == 30 && pill.ActualHeight == 28 && pill.CornerRadius.TopLeft == 6);
+                var topY = pill.TranslatePoint(new Point(0, 0), titleBar).Y;
+                var botY = pill.TranslatePoint(new Point(0, pill.ActualHeight), titleBar).Y;
+                Check(topY >= 6 && titleBar.ActualHeight - botY >= 6);
+            }
+            Check(exitBtn.Style == w.Resources["TitleBarCloseAction"]);
+
+            app.FitWorkArea(new Size(390, 378));
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            w.UpdateLayout();
+            foreach (ButtonBase tb in new ButtonBase[] { moreBtn, pinBtn, minBtn, exitBtn })
+            {
+                Check(tb.ActualWidth == 32 && tb.ActualHeight == 30);
+                var pill = TemplateBorder(tb, "B");
+                Check(pill != null && pill.ActualWidth == 28 && pill.ActualHeight == 26);
+                var topY = pill.TranslatePoint(new Point(0, 0), titleBar).Y;
+                var botY = pill.TranslatePoint(new Point(0, pill.ActualHeight), titleBar).Y;
+                Check(topY >= 5 && titleBar.ActualHeight - botY >= 5);
+            }
+            app.FitWorkArea(new Size(1024, 768));
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            // Enable CreateLobby for testing PrimaryAction
+            await app.engine.Poll();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(createBtn.IsEnabled);
+
+            // 3. Mouse clicks must NEVER leave ShowFocusVisual=true or Mint focus border
+            Check(!FocusCue.GetShowFocusVisual(w) && !FocusCue.GetShowFocusVisual(minBtn));
+            RaiseMouseDown(minBtn);
+            minBtn.Focus();
+            Keyboard.Focus(minBtn);
+            w.UpdateLayout();
+            Check(!FocusCue.GetShowFocusVisual(w) && !FocusCue.GetShowFocusVisual(minBtn));
+            Check(TemplateBorder(minBtn, "B").BorderBrush != mint);
+
+            RaiseMouseDown(wishBtn);
+            wishBtn.Focus();
+            Keyboard.Focus(wishBtn);
+            w.UpdateLayout();
+            Check(!FocusCue.GetShowFocusVisual(wishBtn));
+            Check(TemplateBorder(wishBtn, "B").BorderBrush != mint);
+
+            RaiseMouseDown(createBtn);
+            createBtn.Focus();
+            Keyboard.Focus(createBtn);
+            w.UpdateLayout();
+            Check(!FocusCue.GetShowFocusVisual(createBtn));
+            Check(TemplateBorder(createBtn, "Focus").BorderBrush != mint);
+
+            RaiseMouseDown(delaySwap);
+            delaySwap.Focus();
+            Keyboard.Focus(delaySwap);
+            w.UpdateLayout();
+            Check(!FocusCue.GetShowFocusVisual(delaySwap));
+            Check(TemplateBorder(delaySwap, "Focus").BorderBrush != mint);
+
+            // Pure modifier keys must not turn ShowFocusVisual on
+            RaiseKeyDown(w, Key.LeftShift);
+            RaiseKeyDown(w, Key.LeftCtrl);
+            RaiseKeyDown(w, Key.LeftAlt);
+            Check(!FocusCue.GetShowFocusVisual(w));
+
+            // 4. TextBox exception: DelayMin keeps Mint input border even on mouse click (ShowFocusVisual == false)
+            RaiseMouseDown(delayMin);
+            delayMin.Focus();
+            Keyboard.Focus(delayMin);
+            w.UpdateLayout();
+            Check(!FocusCue.GetShowFocusVisual(w));
+            if (delayMin.IsKeyboardFocused)
+                Check(TemplateBorder(delayMin, "Frame").BorderBrush == mint);
+
+            // 5. Keyboard navigation (Tab) enables ShowFocusVisual across all MainWindow controls
+            RaiseKeyDown(w, Key.Tab);
+            Check(FocusCue.GetShowFocusVisual(w) && FocusCue.GetShowFocusVisual(minBtn) &&
+                FocusCue.GetShowFocusVisual(delaySwap) && FocusCue.GetShowFocusVisual(createBtn));
+
+            Action<Control, string> checkKeyboardFocusVisible = (ctrl, part) => {
+                ctrl.Focus();
+                Keyboard.Focus(ctrl);
+                w.UpdateLayout();
+                if (ctrl.IsKeyboardFocused)
+                    Check(TemplateBorder(ctrl, part).BorderBrush == mint);
+            };
+            checkKeyboardFocusVisible(minBtn, "B");
+            checkKeyboardFocusVisible(pinBtn, "B");
+            checkKeyboardFocusVisible(moreBtn, "B");
+            checkKeyboardFocusVisible(exitBtn, "B");
+            checkKeyboardFocusVisible(wishBtn, "B");
+            checkKeyboardFocusVisible(autoStatusBtn, "B");
+            checkKeyboardFocusVisible(createBtn, "Focus");
+            checkKeyboardFocusVisible(delaySwap, "Focus");
+
+            // Check LogText & bench hero button under keyboard focus
+            var logs = (StackPanel)w.FindName("Logs");
+            var topLog = (TextBlock)((Grid)logs.Children[0]).Children[1];
+            topLog.Focus();
+            Keyboard.Focus(topLog);
+            w.UpdateLayout();
+            if (topLog.IsKeyboardFocused)
+                Check(topLog.Background == logFocusBg);
+
+            client.Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = Flow.MayhemQueue } } };
+            client.Heroes = new[] { 103, 81, 222 };
+            app.engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow, Flow = client.Session });
+            await app.engine.Poll();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var benchHero = (Button)benchGrid.Children[0];
+            checkKeyboardFocusVisible(benchHero, "B");
+
+            // Mouse down immediately hides focus ring on currently focused control
+            RaiseMouseDown(benchHero);
+            w.UpdateLayout();
+            Check(!FocusCue.GetShowFocusVisual(w) && !FocusCue.GetShowFocusVisual(benchHero));
+            Check(TemplateBorder(benchHero, "B").BorderBrush != mint);
+
+            // 6. Minimize click anti-residue: clicking Minimize with mouse clears focus & stays clean after restore
+            RaiseMouseDown(minBtn);
+            minBtn.Focus();
+            Keyboard.Focus(minBtn);
+            minBtn.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(!FocusCue.GetShowFocusVisual(w) && FocusManager.GetFocusedElement(w) != minBtn);
+            w.WindowState = WindowState.Normal;
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            w.UpdateLayout();
+            Check(!FocusCue.GetShowFocusVisual(w) && FocusManager.GetFocusedElement(w) != minBtn &&
+                TemplateBorder(minBtn, "B").BorderBrush != mint);
+
+            // 7. WishlistWindow :focus-visible & SearchBox exception
+            app.options.Wishlist = new[] { 81, 222 };
+            RaiseMouseDown(wishBtn);
+            var panel = app.OpenWishlistWindow();
+            try
+            {
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                panel.Activate();
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Check(!FocusCue.GetShowFocusVisual(panel));
+                Check(panel.CloseButton.Style == panel.Resources["TitleBarCloseAction"]);
+
+                // SearchBox retains Mint active border on mouse focus even when ShowFocusVisual == false
+                RaiseMouseDown(panel.SearchBox);
+                panel.SearchBox.Focus();
+                Keyboard.Focus(panel.SearchBox);
+                panel.UpdateLayout();
+                Check(!FocusCue.GetShowFocusVisual(panel));
+                if (panel.SearchBox.IsKeyboardFocusWithin)
+                    Check(panel.SearchFrame.BorderBrush == mint);
+
+                // Mouse click on Browse / AutoToggle / Close / ClearAll shows NO Mint focus ring
+                foreach (Control c in new Control[] { panel.BrowseButton, panel.CloseButton, panel.ClearAllButton })
+                {
+                    RaiseMouseDown(c);
+                    c.Focus();
+                    Keyboard.Focus(c);
+                    panel.UpdateLayout();
+                    Check(!FocusCue.GetShowFocusVisual(c) && TemplateBorder(c, "B").BorderBrush != mint);
+                }
+                RaiseMouseDown(panel.AutoToggle);
+                panel.AutoToggle.Focus();
+                Keyboard.Focus(panel.AutoToggle);
+                panel.UpdateLayout();
+                Check(!FocusCue.GetShowFocusVisual(panel.AutoToggle) && TemplateBorder(panel.AutoToggle, "Focus").BorderBrush != mint);
+
+                // Tab enables focus ring on WishlistWindow buttons & switch
+                RaiseKeyDown(panel, Key.Tab);
+                Check(FocusCue.GetShowFocusVisual(panel) && FocusCue.GetShowFocusVisual(panel.BrowseButton));
+                panel.BrowseButton.Focus();
+                Keyboard.Focus(panel.BrowseButton);
+                panel.UpdateLayout();
+                if (panel.BrowseButton.IsKeyboardFocused)
+                    Check(TemplateBorder(panel.BrowseButton, "B").BorderBrush == mint);
+
+                panel.AutoToggle.Focus();
+                Keyboard.Focus(panel.AutoToggle);
+                panel.UpdateLayout();
+                if (panel.AutoToggle.IsKeyboardFocused)
+                    Check(TemplateBorder(panel.AutoToggle, "Focus").BorderBrush == mint);
+
+                // Mouse click hides it immediately
+                RaiseMouseDown(panel.AutoToggle);
+                panel.UpdateLayout();
+                Check(!FocusCue.GetShowFocusVisual(panel) && TemplateBorder(panel.AutoToggle, "Focus").BorderBrush != mint);
+            }
+            finally
+            {
+                panel.Close();
+                app.options.Wishlist = new int[0];
+            }
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            // 8. HelpWindow :focus-visible (mouse-opened starts clean; F1/Tab shows focus ring)
+            RaiseMouseDown(moreBtn);
+            var help = app.OpenHelpWindow();
+            try
+            {
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                help.Activate();
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Check(!FocusCue.GetShowFocusVisual(help));
+                Check(help.CloseTitleButton.Style == help.Resources["TitleBarCloseAction"]);
+                // CloseFooterButton is focused on Loaded, but must NOT show Mint focus ring when opened by mouse
+                Check(TemplateBorder(help.CloseFooterButton, "B").BorderBrush != mint);
+
+                RaiseKeyDown(help, Key.Tab);
+                Check(FocusCue.GetShowFocusVisual(help));
+                help.CloseFooterButton.Focus();
+                Keyboard.Focus(help.CloseFooterButton);
+                help.UpdateLayout();
+                if (help.CloseFooterButton.IsKeyboardFocused)
+                    Check(TemplateBorder(help.CloseFooterButton, "B").BorderBrush == mint);
+
+                help.CloseTitleButton.Focus();
+                Keyboard.Focus(help.CloseTitleButton);
+                help.UpdateLayout();
+                if (help.CloseTitleButton.IsKeyboardFocused)
+                    Check(TemplateBorder(help.CloseTitleButton, "B").BorderBrush == mint);
+
+                RaiseMouseDown(help.CloseTitleButton);
+                help.UpdateLayout();
+                Check(!FocusCue.GetShowFocusVisual(help) && TemplateBorder(help.CloseTitleButton, "B").BorderBrush != mint);
+            }
+            finally
+            {
+                help.Close();
+            }
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            // Opening HelpWindow via F1 propagates keyboard focus modality
+            w.Activate();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            RaiseKeyDown(w, Key.F1);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.HelpPanel != null && FocusCue.GetShowFocusVisual(app.HelpPanel));
+            app.HelpPanel.Close();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+            Console.WriteLine("PASS :focus-visible & title bar polish: mouse click leaves zero focus ring, Tab shows focus ring across Main/Wishlist/Help, TextBox keeps active border, Minimize restore clean");
+        }
+        finally
+        {
+            w.Close();
+        }
+    }
+
     [STAThread]
     static int Main()
     {
@@ -2251,6 +2578,7 @@ class WindowTests
                 await TestHelpWindowAndA11y(app);
                 await TestCursorConsistency(app, demo);
                 await TestAutoExitUiAndFlows();
+                await TestFocusVisibleAndTitleBar();
                 TestSmartTopmost(app,demo);
                 await TestWindowPositionMemory();
                 app.engine.Error=-3;

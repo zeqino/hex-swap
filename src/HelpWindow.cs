@@ -83,6 +83,7 @@ namespace HexSwap
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+            FocusCue.Attach(this);
 
             var root = new Grid();
             titleRow = new RowDefinition { Height = new GridLength(42) };
@@ -96,7 +97,7 @@ namespace HexSwap
             {
                 Name = "HelpTitleBar",
                 Background = Brushes.Transparent,
-                Margin = new Thickness(18, 0, 6, 0)
+                Margin = new Thickness(18, 0, 8, 0)
             };
             var titleLeft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             titleLeft.Children.Add(new Ellipse { Width = 7, Height = 7, Fill = mint, Margin = new Thickness(0, 0, 8, 0) });
@@ -110,7 +111,7 @@ namespace HexSwap
             VersionBadge = new TextBlock
             {
                 Name = "HelpVersion",
-                Text = String.IsNullOrWhiteSpace(versionTag) ? "v1.9.0" : versionTag,
+                Text = String.IsNullOrWhiteSpace(versionTag) ? "v1.9.1" : versionTag,
                 FontFamily = MonoFont,
                 FontSize = 11,
                 Foreground = dim,
@@ -123,9 +124,11 @@ namespace HexSwap
             CloseTitleButton = new Button
             {
                 Name = "HelpClose",
-                Width = 36,
+                Style = (Style)Resources["TitleBarCloseAction"],
+                Width = 34,
                 Height = 32,
                 HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
                 ToolTip = "关闭（Esc）",
                 Content = new System.Windows.Shapes.Path
                 {
@@ -315,7 +318,9 @@ namespace HexSwap
 
             titleRow.Height = new GridLength(compact ? 38.0 : 42.0);
             footerRow.Height = new GridLength(compact ? 40.0 : 44.0);
-            titleBar.Margin = new Thickness(rail, 0, narrow ? 4.0 : 6.0, 0);
+            titleBar.Margin = new Thickness(rail, 0, narrow ? 6.0 : 8.0, 0);
+            CloseTitleButton.Width = narrow ? 32.0 : 34.0;
+            CloseTitleButton.Height = compact ? 30.0 : 32.0;
             contentStack.Margin = compact
                 ? new Thickness(rail, 10, 12, 12)
                 : new Thickness(rail, 14, 14, 16);
