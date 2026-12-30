@@ -25,8 +25,8 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("海克斯秒换")]
 [assembly: AssemblyProduct("HexSwap")]
-[assembly: AssemblyVersion("1.10.1.0")]
-[assembly: AssemblyFileVersion("1.10.1.0")]
+[assembly: AssemblyVersion("1.11.0.0")]
+[assembly: AssemblyFileVersion("1.11.0.0")]
 
 namespace HexSwap
 {
@@ -107,6 +107,7 @@ namespace HexSwap
         int previousHero = -1;
         double pendingHistoryShift;
         bool syncingDelayUi;
+        internal Action<string> ClipboardWriter = text => Clipboard.SetText(text);
         Brush Mint { get { return (Brush)window.Resources["Mint"]; } }
         Brush Dim { get { return (Brush)window.Resources["Dim"]; } }
         Brush Gold { get { return (Brush)window.Resources["Gold"]; } }
@@ -293,6 +294,28 @@ namespace HexSwap
             };
             engine.Log = Log;
             engine.Name = Name;
+            engine.CopyLiveChampionName = id => {
+                Action copy = delegate {
+                    try
+                    {
+                        string championName = Name(id);
+                        if (String.IsNullOrWhiteSpace(championName) || championName.StartsWith("#", StringComparison.Ordinal))
+                        {
+                            Log("未能识别当前英雄，未复制名称", true);
+                            return;
+                        }
+                        ClipboardWriter(championName);
+                        Log("已复制当前英雄名称：" + championName, false);
+                    }
+                    catch (Exception ex) { Log("复制英雄名称失败 · " + ex.Message, true); }
+                };
+                try
+                {
+                    if (window.Dispatcher.CheckAccess()) copy();
+                    else window.Dispatcher.BeginInvoke(copy);
+                }
+                catch (Exception ex) { try { Log("复制英雄名称失败 · " + ex.Message, true); } catch (Exception) { } }
+            };
             engine.StatusChanged = Render;
             countdown.Tick += delegate { UpdateTimers(true); };
             positionSaveTimer.Tick += delegate {
@@ -491,6 +514,15 @@ namespace HexSwap
             };
             autoExit.Checked += onAutoExitToggle;
             autoExit.Unchecked += onAutoExitToggle;
+            var copyChampionName = Find<CheckBox>("CopyChampionName");
+            copyChampionName.IsChecked = options.CopyChampionName;
+            RoutedEventHandler onCopyChampionToggle = delegate {
+                options.CopyChampionName = copyChampionName.IsChecked == true;
+                Log(options.CopyChampionName ? "已开启进入对局时复制当前英雄名称" : "已关闭进入对局时复制当前英雄名称", false);
+                Save();
+            };
+            copyChampionName.Checked += onCopyChampionToggle;
+            copyChampionName.Unchecked += onCopyChampionToggle;
             var delaySwap = Find<CheckBox>("DelaySwap");
             delaySwap.IsChecked = options.DelaySwap;
             RoutedEventHandler onDelayToggle = delegate {
