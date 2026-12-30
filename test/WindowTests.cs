@@ -87,6 +87,12 @@ class WindowTests
         File.WriteAllText(Path.Combine(path,"81.png"),"bad");
         var fallback=new HeroCatalog(path);
         Check(fallback.Name(81)=="伊泽瑞尔" && fallback.ImageOf(81)!=null);
+        var aliasCatalog = new HeroCatalog(null);
+        Check(aliasCatalog.Search("火女").First().Id == 1 &&
+            aliasCatalog.Search("heianzhinv").First().Id == 1 &&
+            aliasCatalog.Search("ANNIE").First().Id == 1 &&
+            aliasCatalog.Search("ID 81").First().Id == 81 &&
+            aliasCatalog.Search("#81").First().Id == 81);
         var slow=new Assets{Delayed=new TaskCompletionSource<byte[]>()};
         var loading=restored.Sync(slow,true,9999,new int[0]);
         await restored.Sync(null,false,0,new int[0]);
@@ -1147,33 +1153,24 @@ class WindowTests
                 badge157.Visibility == Visibility.Collapsed);
             Capture(w, "wishlist-highlight");
 
-            // 3. Reorder in Wishlist panel: Top, Up, Down, Delete + button spacing >= 8px + target height >= 24px + focus retention
+            // 3. Wishlist ordering uses a dedicated drag handle; delete remains a separate action.
             panel.UpdateLayout();
             var delLuxBtn = FindButtonByAutomationName(panel.WishlistItemsPanel, "删除拉克丝");
-            var downLuxBtn = FindButtonByAutomationName(panel.WishlistItemsPanel, "下移拉克丝");
+            var reorderLuxBtn = FindButtonByAutomationName(panel.WishlistItemsPanel, "拖动或使用 Ctrl+方向键调整拉克丝");
             Check(delLuxBtn != null && delLuxBtn.Height >= 24 && delLuxBtn.Margin.Left >= 8 &&
-                downLuxBtn != null && downLuxBtn.Height >= 24);
+                reorderLuxBtn != null && reorderLuxBtn.Height >= 24 && reorderLuxBtn.Cursor == Cursors.SizeAll);
 
-            var topLuxBtn = FindButtonByAutomationName(panel.WishlistItemsPanel, "置顶拉克丝");
-            ((IInvokeProvider)new ButtonAutomationPeer(topLuxBtn)).Invoke();
-            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            Check(app.options.Wishlist.SequenceEqual(new[] { 99, 81, 222 }) &&
+            Check(AutomationProperties.GetName(reorderLuxBtn).Contains("Ctrl+方向键"));
+            Check(panel.KeyboardReorder(99, Key.Home, ModifierKeys.Control) &&
+                app.options.Wishlist.SequenceEqual(new[] { 99, 81, 222 }) &&
                 Options.Read(tempSettings).Wishlist.SequenceEqual(new[] { 99, 81, 222 }));
-            Check(((TextBlock)badge99.Child).Text == "#1" && ((TextBlock)badge81.Child).Text == "#2");
-            // Focus restored onto Lux's new row button (fallback to 下移 since 置顶 is disabled at #1)
-            var focusedAfterTop = FocusManager.GetFocusedElement(panel) as Button;
-            Check(focusedAfterTop != null && panel.WishlistItemsPanel.IsAncestorOf(focusedAfterTop) &&
-                AutomationProperties.GetName(focusedAfterTop).Contains("拉克丝"));
-
+            Check(!panel.KeyboardReorder(99, Key.Up, ModifierKeys.Control) &&
+                app.options.Wishlist.SequenceEqual(new[] { 99, 81, 222 }));
             panel.UpdateLayout();
-            ((IInvokeProvider)new ButtonAutomationPeer(FindButtonByAutomationName(panel.WishlistItemsPanel, "上移" + name81))).Invoke();
-            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            Check(app.options.Wishlist.SequenceEqual(new[] { 81, 99, 222 }));
-
-            panel.UpdateLayout();
-            ((IInvokeProvider)new ButtonAutomationPeer(FindButtonByAutomationName(panel.WishlistItemsPanel, "下移拉克丝"))).Invoke();
-            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            Check(app.options.Wishlist.SequenceEqual(new[] { 81, 222, 99 }));
+            CaptureElement((FrameworkElement)panel.Content, "wishlist-order");
+            Check(panel.ReorderDrop(99, 2) && app.options.Wishlist.SequenceEqual(new[] { 81, 222, 99 }) &&
+                Options.Read(tempSettings).Wishlist.SequenceEqual(new[] { 81, 222, 99 }));
+            Check(!panel.ReorderDrop(99, 2) && app.options.Wishlist.SequenceEqual(new[] { 81, 222, 99 }));
 
             panel.UpdateLayout();
             ((IInvokeProvider)new ButtonAutomationPeer(FindButtonByAutomationName(panel.WishlistItemsPanel, "删除拉克丝"))).Invoke();
@@ -1709,7 +1706,7 @@ class WindowTests
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         var help = app.HelpPanel;
         Check(help != null && help.IsVisible && !app.IsMoreMenuOpen && help.Background == field &&
-            help.VersionBadge.Text == "v1.10.0" && help.BodyScroll != null);
+            help.VersionBadge.Text == "v1.10.1" && help.BodyScroll != null);
 
         // v1.8.2: HelpWindow also stays inside regular (466x528) and compact (390x378) owner heights
         var origMonitors = app.GetMonitors;
@@ -1852,18 +1849,12 @@ class WindowTests
 
             string name81 = app.heroes.Name(81);
             string name222 = app.heroes.Name(222);
-            var top1 = FindButtonByAutomationName(panel.WishlistItemsPanel, "置顶" + name81);
-            var up1 = FindButtonByAutomationName(panel.WishlistItemsPanel, "上移" + name81);
-            var down1 = FindButtonByAutomationName(panel.WishlistItemsPanel, "下移" + name81);
+            var reorder1 = FindButtonByAutomationName(panel.WishlistItemsPanel, "拖动或使用 Ctrl+方向键调整" + name81);
             var del1 = FindButtonByAutomationName(panel.WishlistItemsPanel, "删除" + name81);
-            var top2 = FindButtonByAutomationName(panel.WishlistItemsPanel, "置顶" + name222);
-            var down2 = FindButtonByAutomationName(panel.WishlistItemsPanel, "下移" + name222);
-            Check(!top1.IsEnabled && top1.Cursor == Cursors.Arrow &&
-                !up1.IsEnabled && up1.Cursor == Cursors.Arrow &&
-                down1.IsEnabled && down1.Cursor == Cursors.Hand &&
+            var reorder2 = FindButtonByAutomationName(panel.WishlistItemsPanel, "拖动或使用 Ctrl+方向键调整" + name222);
+            Check(reorder1.IsEnabled && reorder1.Cursor == Cursors.SizeAll &&
                 del1.IsEnabled && del1.Cursor == Cursors.Hand &&
-                top2.IsEnabled && top2.Cursor == Cursors.Hand &&
-                !down2.IsEnabled && down2.Cursor == Cursors.Arrow);
+                reorder2.IsEnabled && reorder2.Cursor == Cursors.SizeAll);
             CheckInteractiveCursor(del1, "Wishlist.DeleteButton");
         }
         finally
