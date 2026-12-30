@@ -25,12 +25,12 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("海克斯秒换")]
 [assembly: AssemblyProduct("HexSwap")]
-[assembly: AssemblyVersion("1.9.2.0")]
-[assembly: AssemblyFileVersion("1.9.2.0")]
+[assembly: AssemblyVersion("1.10.0.0")]
+[assembly: AssemblyFileVersion("1.10.0.0")]
 
 namespace HexSwap
 {
-    internal sealed class App
+    internal sealed partial class App
     {
         static readonly FontFamily MonoFont = new FontFamily("Consolas");
         static readonly Brush MintPillBorder = Freeze(new SolidColorBrush(Color.FromArgb(0x66, 0x66, 0xEA, 0xD4)));
@@ -194,11 +194,15 @@ namespace HexSwap
                         try { application.Shutdown(1); } catch (Exception) { }
                     };
                     var app = new App(demo);
-                    app.window.Loaded += async delegate {
+                    application.MainWindow = app.window;
+                    application.ShutdownMode = ShutdownMode.OnMainWindowClose;
+                    application.Startup += async delegate {
+                        if (app.options.Floating.Enabled) app.StartFloating();
+                        else app.window.Show();
                         app.StartAutoUpdateCheck();
                         await app.engine.Run();
                     };
-                    application.Run(app.window);
+                    application.Run();
                 }
             }
             catch (Exception ex)
@@ -207,19 +211,24 @@ namespace HexSwap
             }
         }
 
-        internal App(bool demo, Demo preview=null, string settingsFile=null)
+        internal static T LoadView<T>(string name)
         {
-            this.demo = demo;
-            SettingsFile = settingsFile;
-            using (var input = Assembly.GetExecutingAssembly().GetManifestResourceStream("Main.xaml"))
+            using (var input = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
             using (var reader = new StreamReader(input))
             {
                 string xaml = reader.ReadToEnd();
                 string asmName = Assembly.GetExecutingAssembly().GetName().Name;
                 if (asmName != "HexSwap")
                     xaml = xaml.Replace("clr-namespace:HexSwap;assembly=HexSwap", "clr-namespace:HexSwap;assembly=" + asmName);
-                window = (Window)XamlReader.Parse(xaml);
+                return (T)XamlReader.Parse(xaml);
             }
+        }
+
+        internal App(bool demo, Demo preview=null, string settingsFile=null)
+        {
+            this.demo = demo;
+            SettingsFile = settingsFile;
+            window = LoadView<Window>("Main.xaml");
             FocusCue.Attach(window);
             string versionTag = Updater.FormatVersionTag(Updater.GetCurrentAppVersion());
             Label("HistoryVersion").Text = versionTag;
@@ -300,10 +309,17 @@ namespace HexSwap
                 }
             };
             EventHandler onDisplayChanged = delegate {
-                if (window.IsLoaded && positionManaged)
-                    window.Dispatcher.BeginInvoke(new Action(delegate { FitCurrentMonitor(true); }));
+                window.Dispatcher.BeginInvoke(new Action(delegate {
+                    if (windowClosed) return;
+                    if (window.IsLoaded && positionManaged) FitCurrentMonitor(true);
+                    if (Strip != null && Strip.IsVisible) Strip.Reflow();
+                }));
             };
             Microsoft.Win32.SystemEvents.DisplaySettingsChanged += onDisplayChanged;
+            Microsoft.Win32.UserPreferenceChangedEventHandler onWorkAreaChanged = delegate(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e) {
+                if (e.Category == Microsoft.Win32.UserPreferenceCategory.Desktop) onDisplayChanged(sender, e);
+            };
+            Microsoft.Win32.SystemEvents.UserPreferenceChanged += onWorkAreaChanged;
             window.LocationChanged += delegate {
                 if (window.IsLoaded && !applyingPosition && window.WindowState == WindowState.Normal)
                 {
@@ -321,7 +337,9 @@ namespace HexSwap
             };
             window.Closed += delegate {
                 windowClosed = true;
+                DisposeFloating();
                 Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= onDisplayChanged;
+                Microsoft.Win32.SystemEvents.UserPreferenceChanged -= onWorkAreaChanged;
                 positionSaveTimer.Stop();
                 countdown.Stop();
                 updateAutoDismissTimer.Stop();
@@ -386,6 +404,7 @@ namespace HexSwap
                     RecordWindowPosition(true);
                 }
             };
+            ButtonOf("FloatBtn").Click += delegate { StartFloating(); };
             ButtonOf("Exit").Click += delegate { window.Close(); };
             if (!demo) LaunchGame = () => Task.Run((Func<LaunchResult>)GameLauncher.Start);
             ButtonOf("Launch").Click += async delegate { await StartLeague(); };
@@ -738,7 +757,7 @@ namespace HexSwap
             double unscaledW, unscaledH, scale;
             PixelRect placed;
             if (!WindowPlacement.ResolveChild(preferredWidthDip, preferredHeightDip, minWidthDip, minHeightDip,
-                anchorRect, validOwnerRect, monitors, out target, out unscaledW, out unscaledH, out scale, out placed))
+                anchorRect, owner is FloatingWindow ? null : validOwnerRect, monitors, out target, out unscaledW, out unscaledH, out scale, out placed))
                 return;
 
             if (onLayoutSize != null) onLayoutSize(unscaledW, unscaledH);
@@ -774,7 +793,7 @@ namespace HexSwap
             }
         }
 
-        static PixelRect? ReadWindowPixelRectFor(Window w)
+        internal static PixelRect? ReadWindowPixelRectFor(Window w)
         {
             if (w == null) return null;
             var hwnd = new System.Windows.Interop.WindowInteropHelper(w).Handle;
@@ -826,6 +845,11 @@ namespace HexSwap
         }
 
         void WriteWindowPixelRect(PixelRect rect)
+        {
+            PlaceWindow(window, rect);
+        }
+
+        internal static void PlaceWindow(Window window, PixelRect rect)
         {
             var hwnd = new System.Windows.Interop.WindowInteropHelper(window).Handle;
             if (hwnd == IntPtr.Zero) return;
@@ -964,8 +988,8 @@ namespace HexSwap
             var pinBtn = Find<ToggleButton>("Pin");
             var minBtn = ButtonOf("Minimize");
             var exitBtn = ButtonOf("Exit");
-            moreBtn.Width = pinBtn.Width = minBtn.Width = exitBtn.Width = headerBtnW;
-            moreBtn.Height = pinBtn.Height = minBtn.Height = exitBtn.Height = headerBtnH;
+            ButtonOf("FloatBtn").Width = moreBtn.Width = pinBtn.Width = minBtn.Width = exitBtn.Width = headerBtnW;
+            ButtonOf("FloatBtn").Height = moreBtn.Height = pinBtn.Height = minBtn.Height = exitBtn.Height = headerBtnH;
 
             var summary = Find<Grid>("Summary");
             summary.Margin = new Thickness(rail, 0, rail, 0);
@@ -994,7 +1018,7 @@ namespace HexSwap
             double delayBottom = compact ? 8 : 10;
             delayPopover.Width = narrow ? 276 : 278;
             delayPopover.Padding = compact ? new Thickness(11, 9, 11, 9) : new Thickness(12, 10, 12, 10);
-            delayPopover.Margin = new Thickness(0, delayTop, rail, delayBottom);
+            if (delayPopup == null) delayPopover.Margin = new Thickness(0, delayTop, rail, delayBottom);
             delayPopover.MaxHeight = Math.Max(140, height - delayTop - delayBottom - 2);
 
             Find<Border>("HistoryFrame").Padding = new Thickness(rail, 0, narrow ? 10 : 16, 8);
@@ -1026,7 +1050,7 @@ namespace HexSwap
             window.Height = height * scale;
         }
 
-        void Save()
+        internal void Save()
         {
             string target = SettingsFile ?? (demo ? null : file);
             if (target == null) return;
@@ -1046,11 +1070,12 @@ namespace HexSwap
                 if (window.ShowActivated) wishlistWindow.Activate();
                 return wishlistWindow;
             }
-            var panel = new WishlistWindow(window, options, heroes, engine, delegate {
+            Window host = Strip != null && Strip.IsVisible ? (Window)Strip : window;
+            var panel = new WishlistWindow(host, options, heroes, engine, delegate {
                 Save();
                 engine.UpdateWishlist();
-            }, () => GetMonitors != null ? GetMonitors() : EnumerateMonitors(window),
-               () => GetWindowPixelRect != null ? GetWindowPixelRect() : ReadWindowPixelRect(),
+            }, () => GetMonitors != null ? GetMonitors() : EnumerateMonitors(host),
+               () => host == Strip ? ReadWindowPixelRectFor(host) : GetWindowPixelRect != null ? GetWindowPixelRect() : ReadWindowPixelRect(),
                () => ApplyChildPixelRect);
             panel.ShowActivated = window.ShowActivated;
             if (FocusCue.GetShowFocusVisual(window))
@@ -1301,6 +1326,7 @@ namespace HexSwap
 
         void Log(string text,bool error)
         {
+            if (Strip != null && Strip.IsVisible) Strip.Notify(text, error);
             var logs = Find<StackPanel>("Logs");
             var row = new Grid { Height=26 };
             row.Children.Add(new TextBlock {Text=DateTime.Now.ToString("HH:mm:ss.fff"),HorizontalAlignment=HorizontalAlignment.Left,
@@ -1734,6 +1760,9 @@ namespace HexSwap
             var badgeBtn = ButtonOf("UpdateBadgeBtn");
             bool showBadge = availableUpdate != null || applyingUpdate;
             badgeBtn.Visibility = showBadge ? Visibility.Visible : Visibility.Collapsed;
+            // Free space for the live connection label when the update badge shares a narrow header.
+            Find<System.Windows.Shapes.Path>("Mark").Visibility = isCompactWidth && showBadge ? Visibility.Collapsed : Visibility.Visible;
+            Label("AppTitle").FontSize = isCompactWidth && showBadge ? 13 : 15;
             if (showBadge)
             {
                 string tag = availableUpdate != null ? availableUpdate.TagName : "";
@@ -2279,11 +2308,14 @@ namespace HexSwap
                             : "已预约 "+label.Text+timing+"（点击取消预约）")
                         : (wishRank>0 ? "心愿 #"+wishRank+" · " : "")+action+" "+label.Text+"  "+heroes.Title(id)+timing;
                     AutomationProperties.SetName(button,action+label.Text+wishNote+timing);
+                    if (Strip != null && Strip.IsVisible)
+                        Strip.UpdateHero(id, portrait.Background, button.IsEnabled, remaining, wishRank, reserved, (string)button.ToolTip);
                     return remaining>0;
                 };
                 button.Click += async delegate { await engine.Swap(id); };
                 grid.Children.Insert(slot,button);
             }
+            SyncFloating();
             UpdateTimers(false);
         }
 

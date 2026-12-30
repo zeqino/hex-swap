@@ -186,7 +186,11 @@ class WindowTests
     {
         w.UpdateLayout();
         var panel = (FrameworkElement)w.Content;
-        var image = new RenderTargetBitmap((int)w.ActualWidth*scale,(int)w.ActualHeight*scale,96*scale,96*scale,PixelFormats.Pbgra32);
+        CaptureElement(panel, name, scale);
+    }
+    static void CaptureElement(FrameworkElement panel, string name, int scale=1)
+    {
+        var image = new RenderTargetBitmap((int)Math.Ceiling(panel.ActualWidth*scale),(int)Math.Ceiling(panel.ActualHeight*scale),96*scale,96*scale,PixelFormats.Pbgra32);
         image.Render(panel);
         var encoder = new PngBitmapEncoder();
         encoder.Frames.Add(BitmapFrame.Create(image));
@@ -1705,7 +1709,7 @@ class WindowTests
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         var help = app.HelpPanel;
         Check(help != null && help.IsVisible && !app.IsMoreMenuOpen && help.Background == field &&
-            help.VersionBadge.Text == "v1.9.2" && help.BodyScroll != null);
+            help.VersionBadge.Text == "v1.10.0" && help.BodyScroll != null);
 
         // v1.8.2: HelpWindow also stays inside regular (466x528) and compact (390x378) owner heights
         var origMonitors = app.GetMonitors;
@@ -1781,7 +1785,7 @@ class WindowTests
         // 1. All main window buttons & switches
         string[] mainControls =
         {
-            "CreateLobby", "Launch", "WishlistBtn", "DelayBtn", "MoreBtn", "Pin", "Minimize", "Exit",
+            "CreateLobby", "Launch", "WishlistBtn", "DelayBtn", "FloatBtn", "MoreBtn", "Pin", "Minimize", "Exit",
             "AutoStatusBtn", "CancelReturn", "ResumeWishlist",
             "UpdateBadgeBtn", "UpdateNowBtn", "UpdateNotesBtn", "IgnoreUpdateBtn", "CancelUpdateBtn", "CloseUpdateBtn",
             "CheckUpdateBtn", "Help",
@@ -2627,6 +2631,207 @@ class WindowTests
         }
     }
 
+    sealed class FloatingDemo : Demo
+    {
+        public int Requests, Polls;
+        public bool Offline, Reject;
+        public override Task<Flow> GameFlow()
+        {
+            Polls++;
+            if (Offline) throw new ClientError(-6);
+            return base.GameFlow();
+        }
+        public override Task Swap(int id)
+        {
+            Requests++;
+            if (Reject) throw new ClientError(409);
+            return base.Swap(id);
+        }
+    }
+
+    static async Task TestFloatingWindow()
+    {
+        var client = new FloatingDemo();
+        var app = new App(true, client);
+        var main = app.window;
+        main.ShowActivated = main.ShowInTaskbar = false;
+        long now = 0;
+        var deadline = new TaskCompletionSource<bool>();
+        int waits = 0;
+        app.engine.NowMs = () => now;
+        app.engine.DelayAsync = (delay, token) => { waits++; return deadline.Task; };
+        try
+        {
+            main.Show();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var entry = (Button)main.FindName("FloatBtn");
+            CheckHit(main, entry);
+            ((IInvokeProvider)new ButtonAutomationPeer(entry)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var strip = app.Strip;
+            Check(strip.IsVisible && !main.IsVisible && !strip.ShowActivated && !strip.ShowInTaskbar && strip.Topmost);
+            var root = (Border)strip.Content;
+            var turn = (Button)root.FindName("Direction");
+            var expand = (Button)root.FindName("Expand");
+            var roster = (StackPanel)root.FindName("Roster");
+            var caption = (TextBlock)root.FindName("Caption");
+            var s = app.options.Floating;
+            Check(caption.Text == "等待客户端" && !s.Vertical);
+            Capture(strip, "floating-waiting", 2);
+            app.options.Wishlist = new[] { 81, 99 };
+            await app.engine.Poll();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(roster.Children.Count == 10 && roster.Orientation == Orientation.Horizontal);
+            var first = (Button)roster.Children[0];
+            Check(first.Width == 44 && first.Height == 44 && (int)first.Tag == 81 &&
+                ToolTipService.GetInitialShowDelay(first) == 300 && AutomationProperties.GetName(first).Contains("#1"));
+            CheckHit(strip, first);
+            ((IInvokeProvider)new ButtonAutomationPeer(first)).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.engine.Reserved == 81 && waits == 1);
+            var planned = app.engine.ReservedDelayMs;
+            Capture(strip, "floating-horizontal", 2);
+            Action flip = () => turn.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            flip();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(s.Vertical && roster.Orientation == Orientation.Vertical && roster.Children[0] == first);
+            CheckHit(strip, expand);
+            Capture(strip, "floating-vertical", 2);
+            for (int i = 0; i < 24; i++)
+            {
+                flip();
+                if (i % 4 == 0) { app.RestoreMain(); app.StartFloating(); }
+                Check(app.Strip == strip && roster.Children[0] == first && app.engine.Reserved == 81 &&
+                    app.engine.ReservedDelayMs == planned && client.Requests == 0 && waits == 1 && client.Polls == 1);
+            }
+            now = 4000;
+            deadline.SetResult(true);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(client.Requests == 1 && app.engine.Current == 81 && !roster.Children.Contains(first));
+            Check(strip.Notice.IsOpen && !strip.Notice.IsHitTestVisible && !strip.Notice.Focusable &&
+                ((TextBlock)((Border)strip.Notice.Child).Child).Text.Contains("已换到"));
+            app.ChangeFloating(() => s.Notices = false);
+            Check(!strip.Notice.IsOpen);
+            app.ChangeFloating(() => s.Notices = true);
+            first.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            Check(client.Requests == 1);
+            now += 5000;
+            app.UpdateTimers(true);
+            strip.BuildMenu();
+            var menu = strip.ContextMenu;
+            Func<string, MenuItem> item = name => menu.Items.OfType<MenuItem>().Single(m => m.Header.ToString().StartsWith(name));
+            Check(item("头像大小").Items.Count == 5 && item("不透明度").Items.Count == 7);
+            menu.PlacementTarget = root;
+            menu.Placement = PlacementMode.Right;
+            menu.IsOpen = true;
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(menu.IsVisible && item("恢复主窗口").ActualHeight >= 24);
+            CaptureElement(menu, "floating-menu");
+            item("头像大小").IsSubmenuOpen = true;
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(((MenuItem)item("头像大小").Items[0]).IsVisible);
+            item("头像大小").IsSubmenuOpen = false;
+            menu.IsOpen = false;
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            item("心愿单自动预约").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            Check(app.options.AutoWishlist);
+            strip.BuildMenu();
+            item("暂停本局").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            Check(app.engine.WishlistPausedForMatch);
+            Capture(strip, "floating-paused-vertical", 2);
+            flip();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Capture(strip, "floating-paused", 2);
+            app.OpenFloatingDelay();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var card = (Border)main.FindName("DelayPopover");
+            Check(card.IsVisible && ((TextBox)main.FindName("DelayMin")).IsVisible);
+            ((Button)main.FindName("DelayPresetFast")).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            Check(app.options.DelayMinMs == 20 && app.options.DelayMaxMs == 60);
+            var popup = (Popup)card.Parent;
+            popup.IsOpen = false;
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(card.Parent == main.FindName("DelayPopoverLayer"));
+            var wishes = app.OpenWishlistWindow();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(wishes.IsVisible && wishes.Owner == strip && wishes.ActualHeight > 200);
+            wishes.Close();
+            s.SelectOnly = true;
+            client.Offline = true;
+            await app.engine.Poll();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(strip.IsVisible && caption.Text == "正在重连" && app.engine.WishlistPausedForMatch);
+            Capture(strip, "floating-reconnect", 2);
+            client.Offline = false;
+            await app.engine.Poll();
+            Check(app.engine.WishlistPausedForMatch);
+            app.engine.ResumeWishlistForMatch();
+            Check(!app.engine.WishlistPausedForMatch);
+            client.Session.phase = "InProgress";
+            await app.engine.Poll();
+            Check(!strip.IsVisible && !main.IsVisible);
+            s.SelectOnly = false;
+            client.Offline = true;
+            await app.engine.Poll();
+            Check(!strip.IsVisible);
+            client.Offline = false;
+            client.Session.phase = "Lobby";
+            await app.engine.Poll();
+            Check(strip.IsVisible && caption.Text == "等待选人");
+            app.ChangeFloating(() => s.SelectOnly = true);
+            Check(!strip.IsVisible);
+            client.Session.phase = "ChampSelect";
+            await app.engine.Poll();
+            foreach (int count in new[] { 0, 1, 2, 5, 10, 12 })
+            {
+                client.Heroes = new[] { 81,103,222,99,157,22,64,51,202,45,412,1,2 }.Take(count+1).ToArray();
+                await app.engine.Poll();
+                foreach (int size in FloatingOptions.Sizes)
+                {
+                    app.ChangeFloating(() => s.Size = size);
+                    flip();
+                    strip.UpdateLayout();
+                    Check(roster.Children.Count == count && roster.Children.Cast<Button>().All(b => b.Width <= size && b.Width >= 32));
+                }
+                if (count == 0) Check(caption.Text == "暂无候补");
+            }
+            app.HideToTray();
+            await app.engine.Poll();
+            Check(!main.IsVisible && !strip.IsVisible);
+            app.RestoreMain();
+            await app.engine.Poll();
+            Check(main.IsVisible && !strip.IsVisible && !s.Enabled);
+            app.StartFloating();
+            expand.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            Check(main.IsVisible && !strip.IsVisible && client.Requests == 1);
+            app.StartFloating();
+            client.Reject = true;
+            now += 10000;
+            app.UpdateTimers(true);
+            await app.engine.Swap(222);
+            Check(strip.Notice.IsOpen && ((TextBlock)((Border)strip.Notice.Child).Child).Text.Contains("HTTP 409"));
+            strip.Close();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(!strip.IsVisible && !main.IsVisible);
+            app.StartFloating();
+        }
+        finally { main.Close(); }
+        Check(!app.Strip.IsVisible && !Application.Current.Windows.Cast<Window>().Contains(app.Strip));
+        var settings = Path.Combine("output", "floating-" + Guid.NewGuid().ToString("N") + ".json");
+        new Options { Floating = new FloatingOptions { Enabled = true, Vertical = true, SelectOnly = true } }.Save(settings);
+        var restored = new App(true, new Demo(), settings);
+        try
+        {
+            restored.StartFloating();
+            Check(!restored.window.IsVisible && !restored.Strip.IsVisible);
+            await restored.engine.Poll();
+            Check(!restored.window.IsVisible && restored.Strip.IsVisible && restored.options.Floating.Vertical);
+        }
+        finally { restored.window.Close(); File.Delete(settings); }
+        Check(!restored.Strip.IsVisible);
+        Console.WriteLine("PASS floating window, shared timer, one swap, orientation, roster, menu, disconnect and tray lifecycle");
+    }
+
     [STAThread]
     static int Main()
     {
@@ -2890,6 +3095,7 @@ class WindowTests
                 await TestFocusVisibleAndTitleBar();
                 TestSmartTopmost(app,demo);
                 await TestWindowPositionMemory();
+                await TestFloatingWindow();
                 app.engine.Error=-3;
                 app.engine.Bench=new int[0];
                 app.engine.Current=0;

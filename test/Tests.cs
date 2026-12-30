@@ -2745,6 +2745,7 @@ class Tests : Demo
         await TestWsSubscribeTimeout();
         await TestBoundariesAndEdgeCases();
         TestWindowPlacementAndOptions();
+        TestFloating();
         TestWishlistOptionsSerialization();
         await TestWishlistAutoSwapAndUpgrading();
         await TestWishlistPurePrioritySwitchAndFallback();
@@ -2759,6 +2760,64 @@ class Tests : Demo
         await TestAutoExitOptionsAndBehavior();
         TestAppManifest();
         TestFocusVisibleXamlContract();
+    }
+
+    static void TestFloating()
+    {
+        var file = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(file, "{\"AutoAccept\":false,\"DelayMinMs\":35}");
+            var legacy = Options.Read(file);
+            var f = legacy.Floating;
+            Assert(!f.Enabled && !f.Vertical && f.Topmost && f.Snap && !f.Locked && f.HoverOpaque && f.Notices &&
+                !f.SelectOnly && f.Size == 44 && f.Opacity == 95, "upgrades preserve full mode and floating defaults");
+            File.WriteAllText(file, "{\"AutoAccept\":true,\"DelayMinMs\":35,\"Floating\":{\"Locked\":true,\"Size\":33,\"Opacity\":-1,\"Topmost\":\"bad\",\"Row\":{\"X\":12}}}");
+            var bad = Options.Read(file);
+            Assert(bad.AutoAccept && bad.DelayMinMs == 35 && bad.Floating.Locked && bad.Floating.Topmost &&
+                bad.Floating.Size == 44 && bad.Floating.Opacity == 95 && bad.Floating.Row == null,
+                "bad floating fields are isolated from other preferences");
+            legacy.WindowX = -240; legacy.WindowY = 180;
+            f.Enabled = f.Vertical = true;
+            f.Row = new BenchAnchor { X = -1100, Y = 70 };
+            f.Column = new BenchAnchor { X = -9, Y = -8, Right = true, Bottom = true };
+            legacy.Save(file);
+            var saved = Options.Read(file);
+            Assert(saved.WindowX == -240 && saved.WindowY == 180 && saved.Floating.Enabled && saved.Floating.Vertical &&
+                saved.Floating.Row.X == -1100 && saved.Floating.Anchor.Bottom && saved.Floating.Anchor.X == -9,
+                "full, row and column positions round-trip independently");
+        }
+        finally { File.Delete(file); }
+
+        foreach (uint dpi in new uint[] { 96, 120, 144, 168, 192 })
+        {
+            var area = new PixelRect(-1250, -777, -30, -47);
+            var screen = new MonitorBounds(area, dpi, dpi);
+            foreach (bool vertical in new[] { false, true })
+            foreach (int size in FloatingOptions.Sizes)
+            foreach (int count in new[] { 0, 1, 2, 5, 10, 12 })
+            {
+                var f = new FloatingOptions { Size = size, Vertical = vertical };
+                var small = BenchLayout.Measure(screen, f, 1);
+                small.Place(screen, area.Right, area.Bottom);
+                var layout = BenchLayout.Measure(screen, f, count);
+                layout.Restore(screen, small.Capture(screen));
+                var r = layout.Rect;
+                if (r.Left < area.Left || r.Top < area.Top || r.Right != area.Right || r.Bottom != area.Bottom ||
+                    layout.Portrait < 32 || layout.Portrait > size || layout.Viewport < 1)
+                    throw new Exception("Floating anchor/DPI mismatch: " + dpi + "/" + count + "/" + size);
+                layout.Restore(screen, new BenchAnchor { X = Int32.MinValue, Y = Int32.MaxValue, Right = true });
+                if (layout.Rect.Left != area.Left || layout.Rect.Bottom != area.Bottom) throw new Exception("Disconnected monitor");
+            }
+            int edge = 0, pad = (int)Math.Round(8 * dpi / 96.0);
+            Assert(BenchLayout.SnapAxis(12 * (int)dpi / 96, 0, 500, dpi, ref edge) == pad &&
+                BenchLayout.SnapAxis(20 * (int)dpi / 96, 0, 500, dpi, ref edge) == pad &&
+                BenchLayout.SnapAxis(20 * (int)dpi / 96 + 1, 0, 500, dpi, ref edge) > pad &&
+                BenchLayout.SnapAxis(500, 0, 500, dpi, ref edge) == 500 - pad, "floating snap hysteresis at " + dpi + " DPI");
+        }
+        var tight = BenchLayout.Measure(new MonitorBounds(new PixelRect(0,0,800,720),192,192),
+            new FloatingOptions { Vertical = true }, 12);
+        Assert(tight.Portrait == 32 && tight.Viewport < 12 * 38 - 6, "shrink before scrolling one axis");
     }
 
     static void TestAppManifest()
@@ -2841,7 +2900,7 @@ class Tests : Demo
             "TextBox style retains active input border on IsKeyboardFocused");
 
         // Title bar buttons use dedicated TitleBarAction / TitleBarCloseAction styles
-        foreach (string name in new[] { "MoreBtn", "Pin", "Minimize" })
+        foreach (string name in new[] { "FloatBtn", "MoreBtn", "Pin", "Minimize" })
         {
             var btn = doc.SelectSingleNode("//*[@*[local-name()='Name']='" + name + "']");
             Assert(btn != null && btn.Attributes["Style"] != null && btn.Attributes["Style"].Value.Contains("TitleBarAction"),

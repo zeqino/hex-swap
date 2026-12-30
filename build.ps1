@@ -125,7 +125,7 @@ public static class HexSwapManifestInspector
 & .\scripts\New-AppIcon.ps1 -Destination "$PSScriptRoot\output\HexSwap.ico"
 $common = @('/nologo','/warn:4','/utf8output','/codepage:65001','/optimize+','/platform:anycpu',
   '/r:System.Management.dll','/r:System.Web.Extensions.dll','/r:System.Net.Http.dll',
-  'src\Client.cs','src\Engine.cs','src\Demo.cs','src\GameLauncher.cs','src\Updater.cs')
+  'src\Client.cs','src\Engine.cs','src\Floating.cs','src\Demo.cs','src\GameLauncher.cs','src\Updater.cs')
 if ($Test) {
     & $csc /target:exe /out:output\Tests.exe @common test\Tests.cs
     if ($LASTEXITCODE) { throw 'Test compilation failed' }
@@ -143,7 +143,7 @@ try {
     }
 } finally { $writer.Close() }
 $wpf = @('PresentationCore','PresentationFramework','WindowsBase') | ForEach-Object { "/r:$fx\WPF\$_.dll" }
-$wpf += @('/r:System.Windows.Forms.dll','/r:System.Drawing.dll','src\FocusCue.cs','src\HeroCatalog.cs','src\WishlistWindow.cs','src\HelpWindow.cs',
+$wpf += @('/r:System.Windows.Forms.dll','/r:System.Drawing.dll','src\FocusCue.cs','src\HeroCatalog.cs','src\WishlistWindow.cs','src\HelpWindow.cs','src\FloatingWindow.cs','src\FloatingHost.cs','/resource:src\Floating.xaml,Floating.xaml',
   '/win32icon:output\HexSwap.ico',$manifestArg)
 $appOut = Join-Path $outDir 'HexSwap.exe'
 & $csc /target:winexe "/out:$appOut" @common @wpf /r:System.Xaml.dll /resource:output\Heroes.resources,Heroes.resources /resource:src\Main.xaml,Main.xaml src\App.cs
