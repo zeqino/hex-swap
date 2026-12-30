@@ -6,11 +6,13 @@
 
 Windows 免安装版 · [更新说明](https://github.com/zeqino/hex-swap/releases/latest)
 
-![主窗口：候补席、延迟胶囊与已预约英雄](docs/screenshots/main-window.png)
-
-![点击延迟胶囊展开的迷你浮层](docs/screenshots/delay-capsule.png)
-
-![未连接时的启动入口](docs/screenshots/launch.png)
+<table>
+  <tr>
+    <td><img src="docs/screenshots/main-window.png" alt="主窗口：候补席、延迟胶囊与已预约英雄" width="320"></td>
+    <td><img src="docs/screenshots/delay-capsule.png" alt="点击延迟胶囊展开的迷你浮层" width="320"></td>
+    <td><img src="docs/screenshots/launch.png" alt="未连接时的启动入口" width="320"></td>
+  </tr>
+</table>
 
 ## 核心功能
 
