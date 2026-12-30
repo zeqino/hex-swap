@@ -1,10 +1,10 @@
 # 海克斯秒换
 
-国服《英雄联盟》大乱斗选人工具：在可置顶的小窗里查看候补英雄，冷却中可以预约，就绪后点击即可换人，支持海克斯大乱斗和普通大乱斗。
+海克斯秒换是国服《英雄联盟》的选人工具，支持海克斯大乱斗和普通大乱斗。
 
 ## [下载最新版 HexSwap.exe](https://github.com/zeqino/hex-swap/releases/latest/download/HexSwap.exe)
 
-Windows 免安装，双击运行并在 UAC 弹窗点击「是」即可连接客户端。[查看 v1.9.2 更新说明](https://github.com/zeqino/hex-swap/releases/tag/v1.9.2)
+Windows 免安装版 · [更新说明](https://github.com/zeqino/hex-swap/releases/latest)
 
 ![主窗口：候补席、延迟胶囊与已预约英雄](docs/screenshots/main-window.png)
 
