@@ -4,13 +4,13 @@
 
 **[下载最新版 HexSwap.exe](https://github.com/zeqino/hex-swap/releases/latest/download/HexSwap.exe)** · [v1.9.0 更新说明](https://github.com/zeqino/hex-swap/releases/tag/v1.9.0) · [SHA-256 校验文件](https://github.com/zeqino/hex-swap/releases/latest/download/SHA256SUMS.txt)
 
-Windows 免安装，下载后双击运行（支持多屏高分屏 `PerMonitorV2` 自适应）。若系统提示缺少 .NET Framework 4.8，可[下载微软运行时](https://dotnet.microsoft.com/zh-cn/download/dotnet-framework/net48)。
+Windows 免安装，下载后直接双击运行（默认自动请求管理员权限，在系统 UAC 弹窗点击「是」即可直接连接国服 WeGame/英雄联盟客户端，无需每次手动右键「以管理员身份运行」；支持多屏高分屏 `PerMonitorV2` 自适应）。若系统提示缺少 .NET Framework 4.8，可[下载微软运行时](https://dotnet.microsoft.com/zh-cn/download/dotnet-framework/net48)。
 
 **升级时**，可以直接使用内置的「一键更新」自动下载、校验 SHA-256 并安全替换重启；也可以退出旧版后手动替换 `HexSwap.exe`。旧版设置会自动保留，新增的「心愿单自动预约」默认关闭，避免升级后未经开启就自动换人。
 
 ## 怎么用
 
-1. 打开 `HexSwap.exe`，点击「启动英雄联盟」。游戏已打开时，工具会自动连接。
+1. 双击打开 `HexSwap.exe` 并在 UAC 提示中点击「是」（自动以管理员身份运行），然后点击「启动英雄联盟」。游戏已打开时，工具会自动连接。
 2. 客户端空闲时，点击右上方的「创建海克斯房」。[进房后](docs/screenshots/created-lobby.png)，在游戏客户端手动开始匹配。
 3. 在游戏里选好初始英雄，点击工具中的候补头像，在底部查看换人结果。
 
@@ -125,15 +125,15 @@ Windows 免安装，下载后双击运行（支持多屏高分屏 `PerMonitorV2`
 
 仓库无需安装 Visual Studio，直接使用 Windows 自带的 .NET Framework 4.x 编译器即可构建（当前版本 `v1.9.0`）：
 
-- **构建发布版**：运行 `.\build.ps1`，在 `dist\HexSwap.exe` 生成单文件可执行程序（嵌入图标与 `PerMonitorV2` 清单，开启 `/warn:4`）。
-- **运行完整测试**：运行 `.\build.ps1 -Test`，编译并执行单元测试与 WPF 窗口自动化测试。测试产物全部隔离输出至 `output\`，不会覆盖 `dist\HexSwap.exe`。
+- **构建发布版**：运行 `.\build.ps1`，在 `dist\HexSwap.exe` 生成单文件可执行程序（嵌入图标、`requireAdministrator` 管理员清单与 `PerMonitorV2` 高分屏感知，开启 `/warn:4`）。
+- **运行完整测试**：运行 `.\build.ps1 -Test`，基于 `src\app.manifest` 动态生成 `asInvoker` 测试清单编译并执行单元测试与 WPF 窗口自动化测试（本地普通权限终端与 CI 均无需 UAC）。测试产物全部隔离输出至 `output\`，不会覆盖 `dist\HexSwap.exe`。
 - **可选 HTTPS 联调测试**：在已安装 Node.js 与 OpenSSL 的环境下，运行 `node test\fixture.js` 与 `node test\fixture.js --reject-early`，验证本地 HTTPS 传输、建房、换人与赛后回房重试流程（与游戏进程和用户设置完全隔离）。
 - **PR 自动预检**：向 `main` 提交 Pull Request 时，GitHub Actions（`.github/workflows/ci.yml`）会在合并前自动于 `windows-latest` 运行版本号一致性校验、`.NET` 编译与单元/WPF 窗口测试以及 Node.js 语法与 HTTPS 联调测试。
 - **自动发版**：合入 `main` 分支时，GitHub Actions（`.github/workflows/release.yml`）会自动校验 `src/App.cs` 与 `src/app.manifest` 的版本号一致性；若对应版本 tag 尚未发布，将自动运行全部测试、构建 `HexSwap.exe`、生成 `SHA256SUMS.txt` 并发布 GitHub Release（已有版本则自动跳过）。
 
 > [!TIP]
-> **已登录却显示[「未连接」](docs/screenshots/connection-permissions.png)？**
+> **关于管理员权限与[连接提示](docs/screenshots/connection-permissions.png)**
 >
-> 请确认工具和游戏客户端使用相同权限。若游戏以管理员身份运行，请先退出当前运行的工具（单实例防重会阻止普通权限与管理员权限同时运行），再右键点击 `HexSwap.exe` 并选择「以管理员身份运行」。
+> v1.9.0 起，直接双击 `HexSwap.exe` 会自动请求管理员权限，在系统 UAC 弹窗点击「是」即可顺利连接国服 WeGame/英雄联盟客户端，无需每次手动右键「以管理员身份运行」。若你从旧版升级、手动降权运行，或仍提示权限不足导致「未连接」，请先完全退出正在运行的实例（单实例防重会阻止多个实例同时运行），再重新双击 `HexSwap.exe` 并允许管理员权限启动。
 
 工具通过英雄联盟客户端本地接口（LCU API）建房、换人、接受对局和返回房间，英雄名称和头像随客户端更新。**不修改游戏文件，不向游戏进程注入代码。** 第三方自动化可能带来账号处罚风险，请遵守所在区服的规则。

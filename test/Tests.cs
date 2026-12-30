@@ -10,9 +10,11 @@ using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
+using System.Xml;
 using HexSwap;
 
 class Tests : Demo
@@ -2755,6 +2757,40 @@ class Tests : Demo
         await TestUpdaterEndToEndHttpAndVerification();
         TestUpdaterReplacementScriptAndRollback();
         await TestAutoExitOptionsAndBehavior();
+        TestAppManifest();
+    }
+
+    static void TestAppManifest()
+    {
+        string manifestPath = Path.Combine("src", "app.manifest");
+        Assert(File.Exists(manifestPath), "src/app.manifest exists at repository root");
+        var doc = new XmlDocument();
+        doc.Load(manifestPath);
+
+        var idNode = doc.SelectSingleNode("/*[local-name()='assembly']/*[local-name()='assemblyIdentity']");
+        var levelNode = doc.SelectSingleNode("//*[local-name()='requestedExecutionLevel']");
+        var dpiNode = doc.SelectSingleNode("//*[local-name()='dpiAwareness']");
+
+        Assert(idNode != null && levelNode != null && dpiNode != null,
+            "src/app.manifest defines assemblyIdentity, requestedExecutionLevel, and dpiAwareness");
+
+        string manifestVersion = idNode.Attributes["version"] != null ? idNode.Attributes["version"].Value : "";
+        string level = levelNode.Attributes["level"] != null ? levelNode.Attributes["level"].Value : "";
+        string uiAccess = levelNode.Attributes["uiAccess"] != null ? levelNode.Attributes["uiAccess"].Value : "";
+        string dpi = dpiNode.InnerText != null ? dpiNode.InnerText.Trim() : "";
+
+        Assert(level == "requireAdministrator" && uiAccess == "false",
+            "src/app.manifest requests requireAdministrator with uiAccess=false");
+        Assert(dpi.IndexOf("PerMonitorV2", StringComparison.Ordinal) >= 0,
+            "src/app.manifest declares PerMonitorV2 dpiAwareness");
+
+        string appSource = File.ReadAllText(Path.Combine("src", "App.cs"), Encoding.UTF8);
+        var asmMatch = Regex.Match(appSource, @"\[assembly:\s*AssemblyVersion\(""(\d+\.\d+\.\d+\.\d+)""\)\]");
+        var fileMatch = Regex.Match(appSource, @"\[assembly:\s*AssemblyFileVersion\(""(\d+\.\d+\.\d+\.\d+)""\)\]");
+        Assert(asmMatch.Success && fileMatch.Success &&
+            manifestVersion == asmMatch.Groups[1].Value &&
+            manifestVersion == fileMatch.Groups[1].Value,
+            "src/app.manifest version matches AssemblyVersion and AssemblyFileVersion (" + manifestVersion + ")");
     }
 
     static async Task TestAutoExitOptionsAndBehavior()

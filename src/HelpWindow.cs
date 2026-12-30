@@ -197,7 +197,8 @@ namespace HexSwap
 
             AddSection(contentStack, "权限与免责声明", dim, new[]
             {
-                "若已登录却提示权限不足，请以与游戏客户端相同的权限运行本工具。第三方自动化可能违反游戏规则并带来账号处罚风险，请遵守所在区服规范。",
+                "直接双击 HexSwap.exe 会自动请求管理员权限，在 UAC 弹窗点击「是」即可直接连接国服 WeGame/英雄联盟客户端，无需每次手动右键「以管理员身份运行」。若仍提示权限不足，请确认已退出旧实例并以管理员权限重新启动。",
+                "本工具仅通过英雄联盟本地接口（LCU API）交互，不修改游戏文件、不向游戏进程注入代码。第三方自动化可能违反游戏规则并带来账号处罚风险，请遵守所在区服规范。",
                 "HexSwap is not endorsed by Riot Games and does not reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games and all associated properties are trademarks or registered trademarks of Riot Games, Inc."
             }, dim, lastSmall: true);
 
