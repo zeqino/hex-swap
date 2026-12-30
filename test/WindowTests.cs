@@ -1706,7 +1706,7 @@ class WindowTests
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         var help = app.HelpPanel;
         Check(help != null && help.IsVisible && !app.IsMoreMenuOpen && help.Background == field &&
-            help.VersionBadge.Text == "v1.10.1" && help.BodyScroll != null);
+            help.VersionBadge.Text == "v1.11.0" && help.BodyScroll != null);
 
         // v1.8.2: HelpWindow also stays inside regular (466x528) and compact (390x378) owner heights
         var origMonitors = app.GetMonitors;
@@ -1904,6 +1904,7 @@ class WindowTests
             var accept = (CheckBox)w.FindName("AutoAccept");
             var ret = (CheckBox)w.FindName("AutoReturn");
             var autoExit = (CheckBox)w.FindName("AutoExit");
+            var copyChampionName = (CheckBox)w.FindName("CopyChampionName");
             var autoStatusBtn = (Button)w.FindName("AutoStatusBtn");
             var autoStatusText = (TextBlock)w.FindName("AutoStatusText");
             var createBtn = (Button)w.FindName("CreateLobby");
@@ -1912,9 +1913,25 @@ class WindowTests
 
             // 1. Default AutoExit=false, toggle persistence, and all 8 combinations of 3-item status echo
             Check(autoExit.IsChecked == false && !app.options.AutoExit);
+            Check(copyChampionName.IsChecked == false && !app.options.CopyChampionName);
             app.SetMoreMenuOpen(true);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             VerifyMoreMenuBounds(w, "autoexit-regular-466x528");
+            Capture(w, "copy-champion-settings");
+
+            ((IToggleProvider)new CheckBoxAutomationPeer(copyChampionName)).Toggle();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.options.CopyChampionName && Options.Read(tempSettings).CopyChampionName);
+            bool clipboardRanOnUiThread = false;
+            string phaseBeforeClipboardFailure = app.engine.Phase;
+            app.ClipboardWriter = text => { clipboardRanOnUiThread = w.Dispatcher.CheckAccess(); throw new InvalidOperationException("clipboard unavailable"); };
+            app.engine.CopyLiveChampionName(103);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(clipboardRanOnUiThread && app.engine.Phase == phaseBeforeClipboardFailure);
+            app.ClipboardWriter = text => Clipboard.SetText(text);
+            ((IToggleProvider)new CheckBoxAutomationPeer(copyChampionName)).Toggle();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(!app.options.CopyChampionName && !Options.Read(tempSettings).CopyChampionName);
 
             var acceptPeer = (IToggleProvider)new CheckBoxAutomationPeer(accept);
             var returnPeer = (IToggleProvider)new CheckBoxAutomationPeer(ret);

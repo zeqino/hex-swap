@@ -771,6 +771,9 @@
        <CheckBox x:Name="AutoExit" Content="随游戏自动退出" FontSize="12" Height="28" Margin="8,1"
         AutomationProperties.Name="随游戏自动退出"
         ToolTip="检测到英雄联盟客户端与对局均退出后自动关闭本工具，未启动游戏前不会误关。"/>
+       <CheckBox x:Name="CopyChampionName" Content="进入对局时复制英雄名" FontSize="12" Height="28" Margin="8,1"
+        AutomationProperties.Name="进入对局时复制英雄名"
+        ToolTip="进入对局后，将你的英雄中文名称复制到 Windows 剪贴板；每局仅复制一次。"/>
        <Border x:Name="MenuDivider1" Height="1" Background="{StaticResource Divider}" Margin="4,5"/>
        <TextBlock x:Name="AppGroupLabel" Text="应用" FontSize="11" FontWeight="Bold"
         Foreground="{StaticResource Dim}" Opacity="0.82" Margin="8,1,8,2"/>

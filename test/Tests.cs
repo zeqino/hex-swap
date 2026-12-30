@@ -1837,6 +1837,99 @@ class Tests : Demo
         finally { File.Delete(config); }
     }
 
+    static void TestCopyChampionNameFlow()
+    {
+        var client = new Demo();
+        var disabled = new Options();
+        Assert(!disabled.CopyChampionName, "CopyChampionName defaults off");
+        using (var engine = new Engine(() => client, disabled))
+        {
+            int copies = 0;
+            engine.CopyLiveChampionName = id => copies++;
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow,
+                Flow = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = Flow.MayhemQueue }, gameId = 42 } } });
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Select, Select = new Selection {
+                localPlayerCellId = 2, myTeam = new[] { new Champion { cellId = 2, championId = 103 } }
+            } });
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow,
+                Flow = new Flow { phase = "InProgress", gameData = new GameData { queue = new QueueInfo { id = Flow.MayhemQueue }, gameId = 42 } } });
+            Assert(copies == 0, "disabled copy setting never invokes clipboard callback");
+        }
+
+        var enabled = new Options { CopyChampionName = true };
+        using (var engine = new Engine(() => client, enabled))
+        {
+            var copied = new List<int>();
+            engine.CopyLiveChampionName = id => copied.Add(id);
+            var selection = new Selection { localPlayerCellId = 2,
+                myTeam = new[] { new Champion { cellId = 2, championId = 103 } } };
+            // Selection can arrive first and must survive the phase event that clears the roster.
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Select, Select = selection });
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow,
+                Flow = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = Flow.MayhemQueue }, gameId = 77 } } });
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Select, Select = selection });
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow,
+                Flow = new Flow { phase = "GameStart", gameData = new GameData { queue = new QueueInfo { id = Flow.MayhemQueue }, gameId = 77 } } });
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow,
+                Flow = new Flow { phase = "Reconnect", gameData = new GameData { queue = new QueueInfo { id = Flow.MayhemQueue }, gameId = 77 } } });
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow,
+                Flow = new Flow { phase = "InProgress", gameData = new GameData { queue = new QueueInfo { id = Flow.MayhemQueue }, gameId = 77 } } });
+            Assert(copied.SequenceEqual(new[] { 103 }), "GameStart/phase resync/reconnect copies only once using the selected champion");
+        }
+
+        using (var engine = new Engine(() => client, new Options { CopyChampionName = true }))
+        {
+            int copies = 0;
+            engine.CopyLiveChampionName = id => copies++;
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow,
+                Flow = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = Flow.MayhemQueue } } } });
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Select, Select = new Selection {
+                localPlayerCellId = 2, myTeam = new[] { new Champion { cellId = 2, championId = 0 } }
+            } });
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow,
+                Flow = new Flow { phase = "InProgress", gameData = new GameData { queue = new QueueInfo { id = Flow.MayhemQueue } } } });
+            Assert(copies == 0, "unknown champion id does not invoke clipboard callback");
+        }
+
+        using (var engine = new Engine(() => client, new Options { CopyChampionName = true }))
+        {
+            var copied = new List<int>();
+            engine.CopyLiveChampionName = id => copied.Add(id);
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow,
+                Flow = new Flow { phase = "InProgress", gameData = new GameData { queue = new QueueInfo { id = Flow.MayhemQueue }, gameId = 88 } } });
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Select, Select = new Selection {
+                localPlayerCellId = 2, myTeam = new[] { new Champion { cellId = 2, championId = 222 } }
+            } });
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow,
+                Flow = new Flow { phase = "InProgress", gameData = new GameData { queue = new QueueInfo { id = Flow.MayhemQueue }, gameId = 88 } } });
+            Assert(copied.SequenceEqual(new[] { 222 }), "late resync selection in live phase copies once when identity arrives after phase");
+        }
+
+        using (var engine = new Engine(() => client, new Options { CopyChampionName = true }))
+        {
+            int attempts = 0;
+            engine.CopyLiveChampionName = id => { attempts++; throw new InvalidOperationException("clipboard unavailable"); };
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow,
+                Flow = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = Flow.MayhemQueue } } } });
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Select, Select = new Selection {
+                localPlayerCellId = 2, myTeam = new[] { new Champion { cellId = 2, championId = 103 } }
+            } });
+            engine.HandleEvent(new ClientEvent { Kind = EventKind.Flow,
+                Flow = new Flow { phase = "InProgress", gameData = new GameData { queue = new QueueInfo { id = Flow.MayhemQueue } } } });
+            Assert(attempts == 1 && engine.Phase == "InProgress", "clipboard callback failure is swallowed and does not interrupt game flow");
+        }
+
+        string config = Path.GetTempFileName();
+        try
+        {
+            enabled.Save(config);
+            Assert(Options.Read(config).CopyChampionName, "CopyChampionName persists when enabled");
+            File.WriteAllText(config, "{\"AutoAccept\":true}");
+            Assert(!Options.Read(config).CopyChampionName, "legacy settings default CopyChampionName to off");
+        }
+        finally { File.Delete(config); }
+    }
+
     static async Task TestWishlistAutoSwapAndUpgrading()
     {
         // 1. Holding non-wishlist hero -> auto-reserves in BAN_PICK, waits for FINALIZATION + 3s + extraMs, swaps with source log
@@ -2747,6 +2840,7 @@ class Tests : Demo
         TestWindowPlacementAndOptions();
         TestFloating();
         TestWishlistOptionsSerialization();
+        TestCopyChampionNameFlow();
         await TestWishlistAutoSwapAndUpgrading();
         await TestWishlistPurePrioritySwitchAndFallback();
         await TestWishlistManualOverridePauseAndAntiLoop();

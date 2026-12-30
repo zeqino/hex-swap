@@ -20,6 +20,7 @@ namespace HexSwap
         public bool AutoAccept { get; set; }
         public bool AutoReturn { get; set; }
         public bool AutoExit { get; set; }
+        public bool CopyChampionName { get; set; }
         public bool Pinned { get; set; }
         public bool DelaySwap { get; set; }
         public int DelayMinMs { get; set; }
@@ -513,11 +514,14 @@ namespace HexSwap
             get { return AutoExitState == AutoExitStatus.CountingDown ? (int)Math.Max(0, (autoExitAtMs - NowMs() + 999) / 1000) : 0; }
         }
         public Action AutoExitRequested = delegate {};
+        public Action<int> CopyLiveChampionName = delegate {};
         public bool Accepted { get { return accepted; } }
         public bool Accepting { get { return acceptCts != null; } }
         public string PlayerResponse { get; private set; }
         public Action StatusChanged = delegate {};
         TaskCompletionSource<bool> waitingReservation;
+        int matchChampion;
+        bool matchChampionCopyHandled;
         Selection pendingSelect;
         bool swapSelectReceived;
         Selection swapSelectSnapshot;
@@ -773,12 +777,19 @@ namespace HexSwap
                 ReturnState = ReturnStatus.Idle;
             }
             if (Phase == "ReadyCheck" && queue != Queue) ResetReadyCheck();
+            bool enteringChampSelect = phase == "ChampSelect" && Phase != "ChampSelect";
             bool leavingChampSelect = phase != "ChampSelect" || !Flow.IsSupportedQueue(queue);
             bool newChampSelectGame = phase == "ChampSelect" && id != 0 && gameId != 0 && id != gameId;
             if (leavingChampSelect || newChampSelectGame) ResetWishlistMatchState();
+            if (enteringChampSelect || newChampSelectGame)
+            {
+                matchChampion = 0;
+                matchChampionCopyHandled = false;
+            }
             Queue = queue;
             Phase = phase;
             gameId = id;
+            if (phase == "GameStart" || phase == "InProgress") TryCopyLiveChampionName();
             if (phase == "ChampSelect" || phase == "GameStart" || phase == "InProgress")
                 lastReturnGameId = null;
         }
@@ -1150,6 +1161,7 @@ namespace HexSwap
             if (select.myTeam != null)
                 me = select.myTeam.FirstOrDefault(x => x != null && x.cellId == select.localPlayerCellId);
             int nextCurrent = me == null ? 0 : me.championId;
+            if (Phase == "ChampSelect" && nextCurrent > 0) matchChampion = nextCurrent;
             int[] nextBench = select.benchEnabled == false || select.benchChampions == null
                 ? new int[0]
                 : select.benchChampions.Where(x => x != null).Select(x => x.championId)
@@ -1202,6 +1214,7 @@ namespace HexSwap
 
             Current = nextCurrent;
             Bench = nextBench;
+            if (Phase == "GameStart" || Phase == "InProgress") TryCopyLiveChampionName();
 
             if (initialPicksComplete && waitingReservation != null)
             {
@@ -1209,6 +1222,15 @@ namespace HexSwap
                 waitingReservation = null;
                 waiting.TrySetResult(true);
             }
+        }
+
+        void TryCopyLiveChampionName()
+        {
+            if (!settings.CopyChampionName || matchChampionCopyHandled || matchChampion <= 0 ||
+                (Phase != "GameStart" && Phase != "InProgress")) return;
+            matchChampionCopyHandled = true;
+            try { CopyLiveChampionName(matchChampion); }
+            catch (Exception ex) { Log("复制英雄名称失败 · " + ex.Message, true); }
         }
 
         async Task SafeDelay(int ms, CancellationToken token)
@@ -1337,10 +1359,12 @@ namespace HexSwap
 
                 if (Phase != "ChampSelect" || !Supported)
                 {
+                    if (IsInGamePhase(Phase)) RememberMatchChampion(pendingSelect);
                     pendingSelect = null;
                     swapSelectReceived = false;
                     swapSelectSnapshot = null;
                     SetRoster(null);
+                    TryCopyLiveChampionName();
                 }
                 else if (pendingSelect != null && Pending == 0)
                 {
@@ -1402,6 +1426,11 @@ namespace HexSwap
                 {
                     // Guard against ChampSelect event arriving slightly ahead of GameFlow event.
                     pendingSelect = ev.Select;
+                    if (IsInGamePhase(Phase))
+                    {
+                        RememberMatchChampion(ev.Select);
+                        TryCopyLiveChampionName();
+                    }
                 }
                 return;
             }
@@ -1422,6 +1451,13 @@ namespace HexSwap
                     var _ = AcceptFromEvent(Queue, ev.Ready);
                 }
             }
+        }
+
+        void RememberMatchChampion(Selection select)
+        {
+            if (matchChampion > 0 || select == null || select.myTeam == null) return;
+            Champion local = select.myTeam.FirstOrDefault(x => x != null && x.cellId == select.localPlayerCellId);
+            if (local != null && local.championId > 0) matchChampion = local.championId;
         }
 
         async Task<bool> EnsureClient()
